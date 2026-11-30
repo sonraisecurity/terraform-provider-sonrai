@@ -40,7 +40,13 @@ func newRoutedClient(t *testing.T, cfg Config, routes map[string]func(vars map[s
 			t.Errorf("no route for %s", m[1])
 			return
 		}
-		_, _ = w.Write([]byte(route(req.Variables)))
+		body := route(req.Variables)
+		if !json.Valid([]byte(body)) {
+			t.Errorf("route for %s returned invalid JSON", m[1])
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
 	})
 	c.cache = newReadCache(!cfg.DisableReadCache)
 	return c, rs
