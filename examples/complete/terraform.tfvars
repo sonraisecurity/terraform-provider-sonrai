@@ -34,6 +34,24 @@ region_controls = {
   "123456789012" = { "ap-south-1" = "disabled", "ap-southeast-3" = "disabled" }
 }
 
+# What a scope does with third parties nobody has decided on, keyed by account,
+# organizational unit or root id. Switching the mode keeps the access every
+# known third party has today; it decides what happens to the next one that
+# turns up. A mode owns every account beneath its scope, so set it at one level
+# of a branch.
+third_party_modes = {
+  "r-abcd" = "DEFAULT_BLOCKED"
+}
+
+# One third party granted or blocked in one account, whichever way the mode
+# goes. The ids come from the sonrai_third_parties data source. A third party
+# that already has the access declared is taken on as it is.
+third_party_access = {
+  "123456789012" = {
+    "2e32503e-0000-4000-8000-000000000000" = "blocked"
+  }
+}
+
 # Just-in-Time access, keyed by id like everything above. An organizational
 # unit id such as ou-ab12-cdef3456 or the root id, r-abcd, works here too, and
 # covers everything beneath it. Each entry is authoritative: it replaces

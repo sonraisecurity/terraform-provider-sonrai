@@ -60,6 +60,17 @@ locals {
       }
     }
   ]...)
+
+  # And for third parties, keyed "third_party_id@account_id".
+  third_party_access = merge([
+    for account_id, third_parties in var.third_party_access : {
+      for third_party_id, access in third_parties : "${third_party_id}@${account_id}" => {
+        resource_id    = account_id
+        third_party_id = third_party_id
+        access         = access
+      }
+    }
+  ]...)
 }
 
 # Which account the template deploys into: the delegated admin account where
@@ -147,6 +158,30 @@ resource "sonrai_region_control" "this" {
   state       = each.value.state
 }
 
+# What each scope does with third parties nobody has decided on. A mode keeps
+# the access every known third party has today, and owns every account beneath
+# the scope it is set on.
+resource "sonrai_third_party_mode" "this" {
+  for_each = var.third_party_modes
+
+  root_scope  = var.root_scope
+  resource_id = each.key
+  mode        = each.value
+}
+
+resource "sonrai_third_party_access" "this" {
+  for_each = local.third_party_access
+
+  root_scope     = var.root_scope
+  resource_id    = each.value.resource_id
+  third_party_id = each.value.third_party_id
+  access         = each.value.access
+
+  # A mode change discards undeployed access changes on the accounts it
+  # touches, so access is staged after every mode.
+  depends_on = [sonrai_third_party_mode.this]
+}
+
 # Authoritative for each scope named: whatever the scope already has is
 # replaced by what is declared here, including enrolments made in the console.
 #
@@ -188,6 +223,8 @@ resource "sonrai_control_submission" "firewall" {
     { for name, r in sonrai_exempted_identity.this : "exempt_${name}" => r.revision },
     { for name, r in sonrai_region_control.this : "region_${name}" => r.revision },
     { for target, r in sonrai_jit_configuration.this : "jit_${target}" => r.revision },
+    { for target, r in sonrai_third_party_mode.this : "third_party_mode_${target}" => r.revision },
+    { for name, r in sonrai_third_party_access.this : "third_party_access_${name}" => r.revision },
     # Moves when the permissions of a deployed custom control are edited, which
     # is what redeploys them.
     { for name, r in sonrai_custom_control.this : "custom_${name}" => r.revision },

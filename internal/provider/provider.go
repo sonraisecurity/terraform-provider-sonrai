@@ -144,6 +144,8 @@ func (p *sonraiProvider) Resources(_ context.Context) []func() resource.Resource
 		NewCustomControlResource,
 		NewOrganizationPolicyResource,
 		NewOrganizationPolicyAttachmentResource,
+		NewThirdPartyModeResource,
+		NewThirdPartyAccessResource,
 	}
 }
 
@@ -157,6 +159,7 @@ func (p *sonraiProvider) DataSources(_ context.Context) []func() datasource.Data
 		NewPendingChangesDataSource,
 		NewCustomControlsDataSource,
 		NewOrganizationPoliciesDataSource,
+		NewThirdPartiesDataSource,
 	}
 }
 
