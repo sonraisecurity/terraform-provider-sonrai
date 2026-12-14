@@ -2,8 +2,8 @@
 
 One root module covering the whole cycle: disable services, protect services
 with exemptions, exempt identities from whole control classes, disable regions,
-configure Just-in-Time access, define custom controls and organization
-policies, assign approvers,
+set third-party modes and grant or block third parties, configure Just-in-Time
+access, define custom controls and organization policies, assign approvers,
 submit, and deploy the resulting CloudFormation template.
 
 Accounts, organizational units and the root are named by their cloud-native id

@@ -47,6 +47,8 @@ an organization's controls lives nowhere you can review or diff.
 | `sonrai_custom_control` | A custom control: a named group of permissions to protect or block |
 | `sonrai_organization_policy` | A service control or resource control policy of your own (AWS) |
 | `sonrai_organization_policy_attachment` | An organization policy attached to an account, OU or root |
+| `sonrai_third_party_mode` | Whether third parties nobody has decided on are granted or blocked at a scope (AWS) |
+| `sonrai_third_party_access` | One third party granted or blocked in one account (AWS) |
 
 ### Data sources
 
@@ -58,6 +60,7 @@ an organization's controls lives nowhere you can review or diff.
 | `sonrai_entitlements` | AWS permission sets, account access roles and SAML roles at a scope |
 | `sonrai_custom_controls` | The custom controls defined in the organization, and where each is deployed |
 | `sonrai_organization_policies` | The organization policies in an AWS organization, and where each is attached |
+| `sonrai_third_parties` | The third parties under a root scope, whether each is granted or blocked, and the scope's mode |
 | `sonrai_control_transaction` | A submission's progress, optionally waiting for it to finish |
 | `sonrai_pending_changes` | What a submission under a root scope would deploy if it ran now |
 
@@ -552,6 +555,8 @@ Set these in `terraform.tfvars`:
 | `protected_services` | map(object) | `{}` | `resource_id`, `control_key`, `exempt_identities`, `exempt_sso_actor_ids` |
 | `exempted_identities` | map(object) | `{}` | `identity`, `exempt_from`, `sso`, `resource_id` (an account or OU id; omit for the whole organization) |
 | `region_controls` | map(map(string)) | `{}` | Account id => region id => `disabled` or `enabled`, e.g. `"123456789012" = { "ap-south-1" = "disabled" }` |
+| `third_party_modes` | map(string) | `{}` | Account, OU or root id => `DEFAULT_GRANTED` or `DEFAULT_BLOCKED`. AWS only |
+| `third_party_access` | map(map(string)) | `{}` | Account id => third-party id => `granted` or `blocked`. AWS only |
 | `jit_configurations` | map(object) | `{}` | Keyed by account, OU or root id: `deny_first`, `enrolled_entitlements` (`name`, `type`, `auto_pod`) |
 | `custom_controls` | map(object) | `{}` | Keyed by a name of your choosing: `title`, `description`, `permissions`, `cloud_type`. Use the name as a control key in `protected_services` or `disabled_services` to attach it |
 | `organization_policies` | map(object) | `{}` | Keyed by name: `content` (JSON), `policy_type`, `name`, `description`, `attach_to` (account, OU or root ids). AWS only |

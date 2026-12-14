@@ -6,7 +6,7 @@ BINARY := terraform-provider-sonrai
 # release stops any consumer on an older Go from reading the module at all --
 # dependency scanners included, and those run only when go.mod changes, so the
 # breakage surfaces long after the commit that caused it.
-export GOTOOLCHAIN := go1.26.11
+export GOTOOLCHAIN := go1.26.12
 
 # Build tools are pinned and fetched with `go run`, which verifies them against
 # the Go module checksum database. The release job imports the registry signing

@@ -76,6 +76,39 @@ variable "region_controls" {
   }
 }
 
+variable "third_party_modes" {
+  description = "Third-party mode, keyed by the cloud-native id of the account, organizational unit or root: \"DEFAULT_GRANTED\" or \"DEFAULT_BLOCKED\". A mode owns every account beneath its scope, so do not also set one on something inside it. AWS only."
+  type        = map(string)
+  default     = {}
+
+  validation {
+    condition = alltrue([
+      for target, mode in var.third_party_modes :
+      can(regex("^([0-9]{12}|ou-[a-z0-9]+-[a-z0-9]+|r-[a-z0-9]+)$", target)) &&
+      contains(["DEFAULT_GRANTED", "DEFAULT_BLOCKED"], mode)
+    ])
+    error_message = "Each third_party_modes key must be an account id such as \"123456789012\", an organizational unit id such as \"ou-ab12-cdef3456\" or a root id such as \"r-abcd\", and each value DEFAULT_GRANTED or DEFAULT_BLOCKED."
+  }
+}
+
+variable "third_party_access" {
+  description = "Third parties to grant or block: cloud-native account id => third-party id => \"granted\" or \"blocked\". Find the ids with the sonrai_third_parties data source. AWS only."
+  type        = map(map(string))
+  default     = {}
+
+  validation {
+    condition = alltrue(flatten([
+      for account_id, third_parties in var.third_party_access : [
+        for third_party_id, access in third_parties :
+        can(regex("^[0-9]{12}$", account_id)) &&
+        length(trimspace(third_party_id)) > 0 &&
+        contains(["granted", "blocked"], access)
+      ]
+    ]))
+    error_message = "Each third_party_access entry needs a 12-digit AWS account id, a third-party id, and an access of \"granted\" or \"blocked\"."
+  }
+}
+
 variable "jit_configurations" {
   description = "Just-in-Time configuration, keyed by the cloud-native id of the account, organizational unit or root it applies to. Each entry replaces whatever is configured there already."
   type = map(object({

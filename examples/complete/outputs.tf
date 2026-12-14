@@ -35,6 +35,25 @@ output "regions" {
   }
 }
 
+output "third_party_modes" {
+  value = {
+    for target, r in sonrai_third_party_mode.this : target => {
+      scope = r.scope, mode = r.mode, previous_mode = r.previous_mode
+    }
+  }
+}
+
+output "third_party_access" {
+  value = {
+    for name, r in sonrai_third_party_access.this : name => {
+      scope            = r.scope
+      third_party_name = r.third_party_name
+      access           = r.access
+      previous_access  = r.previous_access
+    }
+  }
+}
+
 output "jit" {
   value = {
     for target, r in sonrai_jit_configuration.this : target => {

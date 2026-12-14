@@ -454,6 +454,8 @@ with `import` blocks. Each resource's import ID:
 | `sonrai_custom_control` | `cloud_type:control_key` | `aws:datadestruction` |
 | `sonrai_organization_policy` | The policy id | `a1b2c3d4-0000-4000-8000-000000000000` |
 | `sonrai_organization_policy_attachment` | `policy_id@root_scope@resource_id` | `a1b2c3d4-0000-4000-8000-000000000000@aws/r-abcd@ou-abcd-1a2b3c4d` |
+| `sonrai_third_party_mode` | `root_scope@resource_id` | `aws/r-abcd@r-abcd` |
+| `sonrai_third_party_access` | `third_party_id@root_scope@resource_id` | `2e32503e-0000-4000-8000-000000000000@aws/r-abcd@123456789012` |
 | `sonrai_control_submission` | The transaction id | `a1b2c3d4-0000-4000-8000-000000000000` |
 | `aws_cloudformation_stack` | The stack name | `SonraiCloudPermissionFirewall` |
 
@@ -525,9 +527,72 @@ import {
   to       = sonrai_custom_control.this[each.key]
   id       = "${each.value.cloud_type}:${lower(replace(each.value.title, " ", ""))}"
 }
+
+# An entry whose control_key names one of custom_controls needs that control's
+# real key here instead.
+import {
+  for_each = var.protected_services
+  to       = sonrai_account_protected_service.this[each.key]
+  id       = "${each.value.control_key}@${var.root_scope}@${each.value.resource_id}"
+}
+
+import {
+  for_each = var.exempted_identities
+  to       = sonrai_exempted_identity.this[each.key]
+  id = join("@", concat(
+    [each.value.identity, var.root_scope, coalesce(each.value.resource_id, local.root_id)],
+    each.value.sso ? ["sso"] : [],
+  ))
+}
+
+import {
+  for_each = var.third_party_modes
+  to       = sonrai_third_party_mode.this[each.key]
+  id       = "${var.root_scope}@${each.key}"
+}
+
+import {
+  for_each = local.third_party_access
+  to       = sonrai_third_party_access.this[each.key]
+  id       = "${each.value.third_party_id}@${var.root_scope}@${each.value.resource_id}"
+}
 ```
 
-Protected services and exempted identities follow the same pattern. Then:
+Organization policies are imported by id, which the platform assigns. Look the
+ids up by name; only a policy written in Sonrai can be imported:
+
+```hcl
+data "sonrai_organization_policies" "adopt" {
+  root_scope = var.root_scope
+}
+
+locals {
+  # Fails on two authored policies with one name, which have to be told apart
+  # by hand.
+  adopt_policy_ids = {
+    for p in data.sonrai_organization_policies.adopt.policies : p.name => p.id
+    if p.authored
+  }
+}
+
+import {
+  for_each = var.organization_policies
+  to       = sonrai_organization_policy.this[each.key]
+  id       = local.adopt_policy_ids[coalesce(each.value.name, each.key)]
+}
+
+import {
+  for_each = local.policy_attachments
+  to       = sonrai_organization_policy_attachment.this[each.key]
+  id = join("@", [
+    local.adopt_policy_ids[coalesce(var.organization_policies[each.value.policy].name, each.value.policy)],
+    var.root_scope,
+    each.value.resource_id,
+  ])
+}
+```
+
+Then:
 
 1. Fill `terraform.tfvars` with what is deployed, and set `submit = true`.
 2. Run `terraform plan`. Every import should show no changes, apart from the
@@ -551,6 +616,19 @@ Things to know about imported resources:
 - **Approvers** are authoritative for the approvers assigned at their scope.
   List every one, or the next apply removes the rest. Nothing is recorded to
   restore, so destroying one leaves the approval type as it is.
+- **Exempted identities** are authoritative for `exempt_from`. List every kind
+  the identity is exempt from at that scope, or the next apply removes the
+  rest.
+- **Organization policies** are authoritative for `content`, the whole
+  document. Write all of it, or the next apply replaces it and redeploys the
+  policy wherever it is attached.
+- **Organization policy attachments** are imported where the policy is
+  attached, not where it is inherited. Import at the organizational unit or
+  root that `sonrai_organization_policies` reports in `attached_resource_ids`.
+- **Third-party modes and access** do not have to be imported: one that
+  already matches is taken on as it is when created. Imported, they take the
+  platform's reading as their starting point and have no recorded previous
+  value, so destroying one leaves the mode or the access as it is.
 
 ## Troubleshooting
 
@@ -610,12 +688,14 @@ Which targets a resource accepts depends on what it manages:
 
 | Resource | Accepts |
 |---|---|
-| `sonrai_account_disabled_service`, `sonrai_account_protected_service`, `sonrai_region_control` | Accounts only. To cover several accounts, list each one. |
-| `sonrai_jit_configuration`, `sonrai_exempted_identity`, `sonrai_approvers`, `sonrai_entitlements`, `sonrai_organization_policy_attachment` | Accounts, organizational units and the root. |
+| `sonrai_account_disabled_service`, `sonrai_account_protected_service`, `sonrai_region_control`, `sonrai_third_party_access` | Accounts only. To cover several accounts, list each one. |
+| `sonrai_jit_configuration`, `sonrai_exempted_identity`, `sonrai_approvers`, `sonrai_entitlements`, `sonrai_organization_policy_attachment`, `sonrai_third_party_mode` | Accounts, organizational units and the root. |
 
 `sonrai_custom_control` belongs to the whole organization and takes neither.
 `sonrai_organization_policy` takes only the `root_scope` of the AWS
 organization it is written for; where it applies is set by its attachments.
+`sonrai_third_parties` lists a whole `root_scope`, and takes a `resource_id`
+only to narrow the list to one account or organizational unit.
 `sonrai_scope` resolves any of these ids to its path, for reference.
 
 The provider resolves the scope path on every operation, so moving an account
@@ -1332,6 +1412,112 @@ told apart from inheritance: it reads as present for as long as the unit's
 does, and creating it is rejected as already attached. The platform also
 refuses to detach at a scope the policy reaches only from above.
 
+### `sonrai_third_party_mode`
+
+Sets what a scope does with third parties nobody has decided on. AWS only.
+
+| Attribute | Type | | |
+|---|---|---|---|
+| `root_scope` | string | required | Cloud organization root scope. Forces replacement. |
+| `resource_id` | string | required | Account id, organizational unit id, or the root's own id. Forces replacement. |
+| `mode` | string | required | `DEFAULT_GRANTED` or `DEFAULT_BLOCKED`. After a refresh, what the platform reports, which can be `MIXED`. |
+| `previous_mode` | string | computed | The mode the scope had before this resource, which destroy restores. Empty when imported. |
+| `scope` | string | computed | Canonical scope path `resource_id` resolved to. |
+| `pending` | bool | computed | True while a staged mode change has not been deployed. |
+| `revision` | string | computed | Changes whenever this resource stages a change. Reference it in the submission's `triggers`. |
+
+```hcl
+resource "sonrai_third_party_mode" "org" {
+  root_scope  = "aws/r-abcd"
+  resource_id = "r-abcd"
+  mode        = "DEFAULT_BLOCKED"
+}
+```
+
+The mode is a default, not a sweep. Switching it keeps the access every third
+party already known at the scope has today, and changes what happens to one
+that turns up later. Read `sonrai_third_parties` first to see what a switch
+would leave granted, and use `sonrai_third_party_access` to change any of it.
+
+Organizational units and the root are accepted. The mode is set on the
+accounts beneath the scope at the time, so an account that joins later keeps
+the platform default of `DEFAULT_GRANTED`. Unlike the service and region
+controls, the gap is not hidden: the scope reads `MIXED`, the next plan shows
+`mode` changing back to the declared value, and applying it covers the new
+account.
+
+That also means a mode declared at a scope owns every account beneath it. Do
+not declare a different mode on something inside it; each resource would read
+the other's change as drift and undo it. Where accounts differ, declare the
+mode per account.
+
+Switching the mode discards undeployed third-party access changes that the
+same identity staged on the accounts it touches. Give every
+`sonrai_third_party_access` under the scope a `depends_on` naming the mode, so
+access is staged after it.
+
+A scope that already has the declared mode is adopted and nothing is staged.
+Destroying the resource restores `previous_mode`. An imported mode has no
+recorded previous mode and is left as it is, with a warning: destroy never
+opens or closes access on a guess. A scope with no accounts enrolled in the
+firewall beneath it has nothing to set a mode on, and the apply fails saying
+so.
+
+### `sonrai_third_party_access`
+
+Grants or blocks one third party in one account. AWS only.
+
+| Attribute | Type | | |
+|---|---|---|---|
+| `root_scope` | string | required | Cloud organization root scope. Forces replacement. |
+| `resource_id` | string | required | AWS account id. OUs and roots are not accepted. Forces replacement. |
+| `third_party_id` | string | required | Id of the third party, from `sonrai_third_parties`. Forces replacement. |
+| `access` | string | required | `granted` or `blocked`. After a refresh, what the platform reports. |
+| `previous_access` | string | computed | The access the third party had before this resource, which destroy restores. Empty when imported. |
+| `scope` | string | computed | Canonical scope path the account resolved to. |
+| `third_party_name` | string | computed | Name the platform has for the third party. |
+| `pending` | bool | computed | True while a staged change has not been deployed. |
+| `revision` | string | computed | Changes whenever this resource stages a change. Reference it in the submission's `triggers`. |
+
+```hcl
+data "sonrai_third_parties" "org" {
+  root_scope = "aws/r-abcd"
+}
+
+locals {
+  third_party_ids = {
+    for tp in data.sonrai_third_parties.org.third_parties : tp.name => tp.third_party_id
+  }
+}
+
+resource "sonrai_third_party_access" "no_vendor" {
+  for_each       = var.account_ids
+  root_scope     = "aws/r-abcd"
+  resource_id    = each.value
+  third_party_id = local.third_party_ids["Example Vendor"]
+  access         = "blocked"
+}
+```
+
+This is the decision for one third party, and it holds whichever way the
+account's mode goes. The third party does not have to have reached the account
+yet, so one can be blocked ahead of time.
+
+Accounts only, for the same reason as the service controls: a decision staged
+at an OU or root expands to the accounts present at the time, and an account
+added later does not join it.
+
+A third party that already has the declared access is adopted and nothing is
+staged. That includes one the mode already covers: declaring `blocked` in an
+account that is `DEFAULT_BLOCKED` records nothing on the platform. If a later
+mode switch changes what the third party gets, the next plan shows `access`
+changing and re-stages it. Destroying the resource restores `previous_access`; an imported decision
+is left as it is, with a warning.
+
+The platform lists some third parties for reference without controlling them,
+Sonrai itself among them. `sonrai_third_parties` marks these `display_only`,
+and declaring one fails the apply.
+
 ## Data sources
 
 ### `sonrai_scope`
@@ -1513,6 +1699,40 @@ policy; one that is not managed is still attached by AWS itself, and
 deployed is not listed. `attached_resource_ids` holds the same places as
 cloud-native ids, in the same order, ready to give
 `sonrai_organization_policy_attachment` as `resource_id`.
+
+### `sonrai_third_parties`
+
+Lists the third parties under a root scope, and the scope's third-party mode.
+AWS only.
+
+| Attribute | Type | | |
+|---|---|---|---|
+| `root_scope` | string | required | Cloud organization root scope. |
+| `resource_id` | string | optional | Account or organizational unit to narrow the list to. Omit for the whole root scope. |
+| `scope` | string | computed | Scope path the list was read at. |
+| `mode` | string | computed | `DEFAULT_GRANTED`, `DEFAULT_BLOCKED`, or `MIXED` when the accounts under the scope disagree. |
+| `mode_pending` | bool | computed | True while a mode change under the scope is staged. |
+| `third_party_ids` | set(string) | computed | Just the ids. |
+| `third_parties` | list(object) | computed | `third_party_id`, `name`, `status`, `pending`, `source`, `display_only`, `account_ids`. |
+
+```hcl
+data "sonrai_third_parties" "org" {
+  root_scope = "aws/r-abcd"
+}
+
+output "blocked_third_parties" {
+  value = [
+    for tp in data.sonrai_third_parties.org.third_parties : tp.name
+    if tp.status == "BLOCKED"
+  ]
+}
+```
+
+A third party is listed where it has been seen reaching an account, or where
+someone has granted or blocked it. `status` is `GRANTED`, `BLOCKED`, or
+`MIXED` when the accounts under the scope disagree, and already counts a
+staged change; `pending` says whether one is outstanding. `account_ids` are
+the third party's own cloud accounts.
 
 ### `sonrai_pending_changes`
 
