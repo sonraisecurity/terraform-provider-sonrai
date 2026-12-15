@@ -49,6 +49,9 @@ an organization's controls lives nowhere you can review or diff.
 | `sonrai_organization_policy_attachment` | An organization policy attached to an account, OU or root |
 | `sonrai_third_party_mode` | Whether third parties nobody has decided on are granted or blocked at a scope (AWS) |
 | `sonrai_third_party_access` | One third party granted or blocked in one account (AWS) |
+| `sonrai_quarantined_identity` | One identity held in quarantine: an IAM user or role, or a GCP service account |
+| `sonrai_zombie_quarantine` | Quarantines every unused identity under a scope, as the console's *Quarantine all* does |
+| `sonrai_cpf_config` | One firewall setting, organization-wide or at a scope |
 
 ### Data sources
 
@@ -61,8 +64,51 @@ an organization's controls lives nowhere you can review or diff.
 | `sonrai_custom_controls` | The custom controls defined in the organization, and where each is deployed |
 | `sonrai_organization_policies` | The organization policies in an AWS organization, and where each is attached |
 | `sonrai_third_parties` | The third parties under a root scope, whether each is granted or blocked, and the scope's mode |
+| `sonrai_quarantined_identities` | The identities in quarantine under a root scope, and the quarantines and releases staged there |
+| `sonrai_cpf_configs` | Every firewall setting that can be set, with its type, unit and current value |
 | `sonrai_control_transaction` | A submission's progress, optionally waiting for it to finish |
 | `sonrai_pending_changes` | What a submission under a root scope would deploy if it ran now |
+
+### Cloud support
+
+Which clouds each resource and data source accepts. A blank means the provider
+rejects that cloud's scopes while the plan is built.
+
+| Resource | AWS | GCP | Azure |
+|---|:-:|:-:|:-:|
+| `sonrai_account_disabled_service` | ✓ | ✓ | ✓ |
+| `sonrai_account_protected_service` | ✓ | ✓ | ✓ |
+| `sonrai_control_submission` | ✓ | ✓ | ✓ |
+| `sonrai_control_reset` | ✓ | ✓ | ✓ |
+| `sonrai_approvers` | ✓ | ✓ | ✓ |
+| `sonrai_cpf_config` | ✓ | ✓ | ✓ ¹ |
+| `sonrai_custom_control` | ✓ | ✓ | |
+| `sonrai_quarantined_identity` | ✓ | ✓ | |
+| `sonrai_zombie_quarantine` | ✓ | ✓ | |
+| `sonrai_exempted_identity` | ✓ | | |
+| `sonrai_region_control` | ✓ | | |
+| `sonrai_jit_configuration` | ✓ | | |
+| `sonrai_third_party_mode` | ✓ | | |
+| `sonrai_third_party_access` | ✓ | | |
+| `sonrai_organization_policy` | ✓ | | |
+| `sonrai_organization_policy_attachment` | ✓ | | |
+
+| Data source | AWS | GCP | Azure |
+|---|:-:|:-:|:-:|
+| `sonrai_scope` | ✓ | ✓ | ✓ |
+| `sonrai_deploy_account` | ✓ | ✓ | ✓ |
+| `sonrai_suggested_exemptions` | ✓ | ✓ | ✓ |
+| `sonrai_pending_changes` | ✓ | ✓ | ✓ |
+| `sonrai_control_transaction` | ✓ | ✓ | ✓ |
+| `sonrai_cpf_configs` | ✓ | ✓ | ✓ ¹ |
+| `sonrai_custom_controls` | ✓ | ✓ | |
+| `sonrai_quarantined_identities` | ✓ | ✓ | |
+| `sonrai_entitlements` | ✓ | | |
+| `sonrai_third_parties` | ✓ | | |
+| `sonrai_organization_policies` | ✓ | | |
+
+¹ Organization-wide settings apply to every cloud. Of the settings at a scope,
+the two auto-quarantine ones act only in AWS and GCP.
 
 Per-attribute reference for each of these is in [`GUIDE.md`](GUIDE.md) and on
 the [Terraform Registry](https://registry.terraform.io/providers/sonraisecurity/sonrai/latest/docs),
