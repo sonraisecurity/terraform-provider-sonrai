@@ -281,8 +281,21 @@ func TestQuarantineChangeNeverSendsAnEmptyTarget(t *testing.T) {
 			_, err := c.QuarantineZombies(ctx, "aws/r-abcd", 0)
 			return err
 		},
-		"release sweep without a scope": func() error {
-			_, err := c.ReleaseZombies(ctx, "")
+		"release under a scope without the scope": func() error {
+			_, err := c.ReleaseQuarantinedUnder(ctx, "aws/r-abcd", "", time.Second)
+			return err
+		},
+		"release under a scope outside its root": func() error {
+			_, err := c.ReleaseQuarantinedUnder(ctx, "aws/r-abcd", "aws/r-abcd2/333333333333", time.Second)
+			return err
+		},
+		"change for a scope outside the root": func() error {
+			_, err := c.ReleaseIdentity(ctx, "aws/r-abcd", QuarantineTarget{
+				ResourceID: "arn:aws:iam::333333333333:role/A", Scope: "aws/r-abcd2/333333333333"})
+			return err
+		},
+		"count without a scope": func() error {
+			_, err := c.QuarantinedCount(ctx, "")
 			return err
 		},
 	}
@@ -313,15 +326,6 @@ func TestZombieSweepIsDirectAndCounted(t *testing.T) {
 	}
 	if _, sent := input["identityTypes"]; sent {
 		t.Error("identityTypes should be left to the platform's default")
-	}
-
-	change, err = c.ReleaseZombies(ctx, "aws/r-abcd/ou-1")
-	if err != nil || change.Count != 7 || change.TransactionID != "tx-9" {
-		t.Fatalf("ReleaseZombies = %+v, %v", change, err)
-	}
-	input = calls[1].Variables["input"].(map[string]any)
-	if input["forceStaged"] != false || input["scope"] != "aws/r-abcd/ou-1" {
-		t.Errorf("unexpected release input: %v", input)
 	}
 }
 
@@ -388,22 +392,6 @@ func TestParseQuarantineIdentity(t *testing.T) {
 	}
 }
 
-func TestQuarantinedOutsideFindsPrefixSiblings(t *testing.T) {
-	var calls []gqlCall
-	c := gqlClient(t, &calls, quarantineResponder)
-	outside, err := c.QuarantinedOutside(context.Background(), "aws/r-abcd")
-	if err != nil {
-		t.Fatalf("QuarantinedOutside: %v", err)
-	}
-	filter := calls[0].Variables["where"].(map[string]any)["scope"].(map[string]any)
-	if filter["op"] != "ILIKE" || filter["value"] != "aws/r-abcd%" {
-		t.Errorf("the guard must ask with the filter the platform releases by, got %v", filter)
-	}
-	if len(outside) != 1 || outside[0].Scope != "aws/r-abcd2/333333333333" {
-		t.Errorf("want the sibling root's identity, got %+v", outside)
-	}
-}
-
 func TestQuarantineIdentityAccount(t *testing.T) {
 	valid := map[string]string{
 		"arn:aws:iam::123456789012:role/Example":              "123456789012",
@@ -446,5 +434,181 @@ func TestWaitForQuarantineChangeTimesOut(t *testing.T) {
 	_, err := c.WaitForQuarantineChange(context.Background(), &QuarantineChange{TransactionID: "tx-3"}, 50*time.Millisecond)
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Errorf("a transaction that stays queued should time out, got %v", err)
+	}
+}
+
+func TestQuarantineStateAsksByIDWhenTheRootIsTooLargeToList(t *testing.T) {
+	item := `{"resourceId":"arn:aws:iam::111111111111:role/R","scope":"aws/r-abcd/111111111111"}`
+	full := `{"data":{"IdentitiesInQuarantine":{"items":[` + strings.TrimSuffix(strings.Repeat(item+",", quarantinePageSize), ",") + `]}}}`
+	listings, byID := 0, 0
+	c := gqlClient(t, nil, func(call gqlCall) string {
+		where, _ := call.Variables["where"].(map[string]any)
+		if _, narrowed := where["resourceId"]; narrowed {
+			byID++
+			if operation(call) == "IdentitiesStagedForQuarantine" {
+				return `{"data":{"IdentitiesStagedForQuarantine":{"items":[]}}}`
+			}
+			return `{"data":{"IdentitiesInQuarantine":{"items":[
+			  {"resourceId":"arn:aws:iam::111111111111:role/Alpha","scope":"aws/r-abcd/111111111111"}]}}}`
+		}
+		listings++
+		return full
+	})
+	ctx := context.Background()
+
+	for range 3 {
+		state, err := c.QuarantineState(ctx, "aws/r-abcd", "arn:aws:iam::111111111111:role/Alpha")
+		if err != nil {
+			t.Fatalf("a root too large to list should be answered by id, got %v", err)
+		}
+		if state.Quarantined == nil {
+			t.Fatal("the identity is quarantined and was reported as not")
+		}
+	}
+	if listings != quarantineMaxPages {
+		t.Errorf("listed %d pages; the root should be found too large once and not paged again", listings)
+	}
+	if byID != 6 {
+		t.Errorf("made %d by-id requests, want two for each of three identities", byID)
+	}
+	if _, err := c.QuarantinedIdentities(ctx, "aws/r-abcd"); err == nil {
+		t.Error("the listing itself must still refuse to report a partial list")
+	}
+}
+
+func TestQuarantinedCountLeavesOutPrefixSiblings(t *testing.T) {
+	var calls []gqlCall
+	c := gqlClient(t, &calls, func(gqlCall) string {
+		return `{"data":{"at":{"count":2},"under":{"count":5}}}`
+	})
+	count, err := c.QuarantinedCount(context.Background(), "aws/r-abcd/ou-1")
+	if err != nil || count != 7 {
+		t.Fatalf("QuarantinedCount = %d, %v", count, err)
+	}
+	at := calls[0].Variables["at"].(map[string]any)["scope"].(map[string]any)
+	under := calls[0].Variables["under"].(map[string]any)["scope"].(map[string]any)
+	if at["op"] != "EQ" || at["value"] != "aws/r-abcd/ou-1" {
+		t.Errorf("unexpected filter for the scope itself: %v", at)
+	}
+	if under["op"] != "STARTS_WITH" || under["value"] != "aws/r-abcd/ou-1/" {
+		t.Errorf("the filter beneath the scope must end in the separator, got %v", under)
+	}
+}
+
+// releaseServer plays a platform holding quarantined rows, which a REMOVE
+// takes out unless they are named in stuck.
+type releaseServer struct {
+	rows    []map[string]any
+	stuck   map[string]bool
+	removes [][]any
+}
+
+func (rs *releaseServer) respond(call gqlCall) string {
+	switch operation(call) {
+	case "IdentitiesInQuarantine":
+		offset := int(call.Variables["offset"].(float64))
+		limit := int(call.Variables["limit"].(float64))
+		page := rs.rows[min(offset, len(rs.rows)):min(offset+limit, len(rs.rows))]
+		raw, _ := json.Marshal(page)
+		return `{"data":{"IdentitiesInQuarantine":{"items":` + string(raw) + `}}}`
+	case "IdentitiesStagedForQuarantine":
+		return `{"data":{"IdentitiesStagedForQuarantine":{"items":[]}}}`
+	case "ChangeQuarantineStatus":
+		input := call.Variables["input"].(map[string]any)
+		identities := input["identities"].([]any)
+		rs.removes = append(rs.removes, identities)
+		gone := map[string]bool{}
+		for _, identity := range identities {
+			id := identity.(map[string]any)["resourceId"].(string)
+			gone[id] = !rs.stuck[id]
+		}
+		var kept []map[string]any
+		for _, row := range rs.rows {
+			if !gone[row["resourceId"].(string)] {
+				kept = append(kept, row)
+			}
+		}
+		rs.rows = kept
+		return fmt.Sprintf(`{"data":{"ChangeQuarantineStatus":{"success":true,"count":%d,"transactionId":"tx-%d"}}}`,
+			len(identities), len(rs.removes))
+	}
+	return `{"data":{"ControlTransactions":{"items":[{"transactionId":"tx","status":"COMPLETED"}]}}}`
+}
+
+func TestReleaseQuarantinedUnderNamesOnlyWhatIsUnderTheScope(t *testing.T) {
+	server := &releaseServer{rows: []map[string]any{
+		{"resourceId": "arn:aws:iam::111111111111:role/A", "name": "A", "account": "111111111111", "scope": "aws/r-abcd/ou-1"},
+		{"resourceId": "arn:aws:iam::222222222222:role/B", "name": "B", "account": "222222222222", "scope": "aws/r-abcd/ou-1/222222222222"},
+		{"resourceId": "arn:aws:iam::333333333333:role/Sibling", "name": "S", "account": "333333333333", "scope": "aws/r-abcd/ou-12/333333333333"},
+	}}
+	c := gqlClient(t, nil, server.respond)
+
+	release, err := c.ReleaseQuarantinedUnder(context.Background(), "aws/r-abcd", "aws/r-abcd/ou-1", time.Second)
+	if err != nil {
+		t.Fatalf("ReleaseQuarantinedUnder: %v", err)
+	}
+	if release.Found != 2 || len(release.Remaining) != 0 || len(release.TransactionIDs) != 1 {
+		t.Errorf("unexpected result: %+v", release)
+	}
+	if len(server.removes) != 1 || len(server.removes[0]) != 2 {
+		t.Fatalf("want one release naming two identities, got %v", server.removes)
+	}
+	for _, identity := range server.removes[0] {
+		if scope := identity.(map[string]any)["scope"].(string); !scopeWithin(scope, "aws/r-abcd/ou-1") {
+			t.Errorf("released an identity outside the scope: %v", identity)
+		}
+	}
+	if len(server.rows) != 1 || server.rows[0]["name"] != "S" {
+		t.Errorf("the sibling whose id begins with the scope's must be left alone, rows: %v", server.rows)
+	}
+}
+
+func TestReleaseQuarantinedUnderReportsWhatIsStillQuarantined(t *testing.T) {
+	server := &releaseServer{
+		rows: []map[string]any{
+			{"resourceId": "arn:aws:iam::111111111111:role/A", "scope": "aws/r-abcd/111111111111"},
+			{"resourceId": "arn:aws:iam::111111111111:role/Stuck", "scope": "aws/r-abcd/111111111111"},
+		},
+		stuck: map[string]bool{"arn:aws:iam::111111111111:role/Stuck": true},
+	}
+	c := gqlClient(t, nil, server.respond)
+
+	release, err := c.ReleaseQuarantinedUnder(context.Background(), "aws/r-abcd", "aws/r-abcd/111111111111", time.Second)
+	if err != nil {
+		t.Fatalf("ReleaseQuarantinedUnder: %v", err)
+	}
+	if len(release.Remaining) != 1 || release.Remaining[0].ResourceID != "arn:aws:iam::111111111111:role/Stuck" {
+		t.Errorf("want the identity the platform left behind, got %+v", release.Remaining)
+	}
+}
+
+func TestReleaseQuarantinedUnderSendsNothingWhenNothingIsQuarantined(t *testing.T) {
+	server := &releaseServer{}
+	c := gqlClient(t, nil, server.respond)
+	release, err := c.ReleaseQuarantinedUnder(context.Background(), "aws/r-abcd", "aws/r-abcd/111111111111", time.Second)
+	if err != nil || release.Found != 0 {
+		t.Fatalf("ReleaseQuarantinedUnder = %+v, %v", release, err)
+	}
+	if len(server.removes) != 0 {
+		t.Error("a release with no identities releases everything under the root; it must never be sent")
+	}
+}
+
+func TestReleaseQuarantinedUnderReleasesInBatches(t *testing.T) {
+	server := &releaseServer{}
+	for i := range quarantineReleaseBatch + 3 {
+		server.rows = append(server.rows, map[string]any{
+			"resourceId": fmt.Sprintf("arn:aws:iam::111111111111:role/R%04d", i), "scope": "aws/r-abcd/111111111111"})
+	}
+	c := gqlClient(t, nil, server.respond)
+	release, err := c.ReleaseQuarantinedUnder(context.Background(), "aws/r-abcd", "aws/r-abcd/111111111111", time.Second)
+	if err != nil {
+		t.Fatalf("ReleaseQuarantinedUnder: %v", err)
+	}
+	if len(server.removes) != 2 || len(server.removes[0]) != quarantineReleaseBatch || len(server.removes[1]) != 3 {
+		t.Errorf("want batches of %d and 3, got %d batches", quarantineReleaseBatch, len(server.removes))
+	}
+	if release.Found != quarantineReleaseBatch+3 || len(release.Remaining) != 0 {
+		t.Errorf("unexpected result: found %d, remaining %d", release.Found, len(release.Remaining))
 	}
 }

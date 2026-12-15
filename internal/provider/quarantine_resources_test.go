@@ -2,10 +2,13 @@ package provider
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
@@ -322,6 +325,93 @@ func TestCheckQuarantineAddress(t *testing.T) {
 		}
 		if got != tc.attribute {
 			t.Errorf("%s in %s at %q: blamed %q, want %q", tc.identity, tc.rootScope, tc.resourceID, got, tc.attribute)
+		}
+	}
+}
+
+func TestZombieReleaseDiagnostics(t *testing.T) {
+	const scope = "aws/r-abcd/111111111111"
+
+	if diags := zombieReleaseDiagnostics(scope, &client.QuarantineRelease{Found: 3}, nil); diags.HasError() {
+		t.Errorf("a release that left nothing behind should not fail: %v", diags)
+	}
+	if diags := zombieReleaseDiagnostics(scope, &client.QuarantineRelease{}, nil); diags.HasError() {
+		t.Errorf("a scope with nothing quarantined should not fail: %v", diags)
+	}
+
+	left := &client.QuarantineRelease{Found: 3, Remaining: []client.QuarantinedIdentity{
+		{ResourceID: "arn:aws:iam::111111111111:role/Stuck"}}}
+	diags := zombieReleaseDiagnostics(scope, left, nil)
+	if !diags.HasError() || !strings.Contains(diags[0].Detail(), "role/Stuck") {
+		t.Errorf("an identity still quarantined must fail the destroy and be named: %v", diags)
+	}
+
+	partial := &client.QuarantineRelease{Found: 600, TransactionIDs: []string{"tx-1"}}
+	diags = zombieReleaseDiagnostics(scope, partial, errors.New("timed out"))
+	if !diags.HasError() || !strings.Contains(diags[0].Detail(), "tx-1") || !strings.Contains(diags[0].Detail(), "timed out") {
+		t.Errorf("a release that failed part of the way must say what was accepted: %v", diags)
+	}
+
+	if diags := zombieReleaseDiagnostics(scope, nil, errors.New("refused")); !diags.HasError() {
+		t.Error("a release that never started must fail the destroy")
+	}
+}
+
+func TestZombieSweepRecordsWhatWasAppliedNotWhatWasSubmitted(t *testing.T) {
+	if got := zombieSweepAdded(10, 17); got != 7 {
+		t.Errorf("zombieSweepAdded(10, 17) = %d", got)
+	}
+	if got := zombieSweepAdded(10, 8); got != 0 {
+		t.Errorf("a count that fell during the sweep should record 0, got %d", got)
+	}
+
+	if warning := sweepShortfall("aws/r-abcd", 7, 7, ""); warning != nil {
+		t.Errorf("a sweep that applied all it took on should not warn: %v", warning)
+	}
+	if warning := sweepShortfall("aws/r-abcd", 0, 0, ""); warning != nil {
+		t.Errorf("a sweep with nothing to do should not warn: %v", warning)
+	}
+	warning := sweepShortfall("aws/r-abcd", 7, 5, "invalid principal: x")
+	if warning == nil || warning.Severity() != diag.SeverityWarning ||
+		!strings.Contains(warning.Detail(), "invalid principal: x") {
+		t.Errorf("a shortfall should warn and quote the transaction, got %v", warning)
+	}
+}
+
+func TestQuarantinedElsewhere(t *testing.T) {
+	target := client.QuarantineTarget{Account: "projects|my-project"}
+	at := func(scope string) *client.QuarantineState {
+		return &client.QuarantineState{Quarantined: &client.QuarantinedIdentity{Scope: scope}}
+	}
+	if got := quarantinedElsewhere(&client.QuarantineState{}, target); got != "" {
+		t.Errorf("an identity that is not quarantined is nowhere else, got %q", got)
+	}
+	if got := quarantinedElsewhere(at("gcp/organizations|1/folders|2/projects|my-project"), target); got != "" {
+		t.Errorf("the same project under any folder is here, got %q", got)
+	}
+	other := "gcp/organizations|1/projects|other-project"
+	if got := quarantinedElsewhere(at(other), target); got != other {
+		t.Errorf("another project should be reported, got %q", got)
+	}
+}
+
+func TestQuarantinedIdentityIDIsTheImportID(t *testing.T) {
+	aws := quarantinedIdentityModel{
+		Identity:   types.StringValue("arn:aws:iam::123456789012:role/Example"),
+		RootScope:  types.StringValue("aws/r-abcd"),
+		ResourceID: types.StringValue("123456789012"),
+	}
+	gcp := quarantinedIdentityModel{
+		Identity:   types.StringValue("principal://iam.googleapis.com/projects/-/serviceAccounts/svc@my-project.iam.gserviceaccount.com"),
+		RootScope:  types.StringValue("gcp/organizations|123"),
+		ResourceID: types.StringValue("my-project"),
+	}
+	for _, m := range []quarantinedIdentityModel{aws, gcp} {
+		identity, rootScope, resourceID, err := parseQuarantinedIdentityImportID(quarantinedIdentityID(m))
+		if err != nil || identity != m.Identity.ValueString() || rootScope != m.RootScope.ValueString() ||
+			resourceID != m.ResourceID.ValueString() {
+			t.Errorf("id %q does not import back to the resource: %q, %q, %q, %v",
+				quarantinedIdentityID(m), identity, rootScope, resourceID, err)
 		}
 	}
 }

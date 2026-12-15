@@ -83,8 +83,9 @@ func (r *quarantinedIdentityResource) Schema(_ context.Context, _ resource.Schem
 			"AWS and GCP.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
-				MarkdownDescription: "Identifier of the form `identity@root_scope`.",
-				Computed:            true,
+				MarkdownDescription: "Identifier of the form `identity@root_scope` in AWS, and " +
+					"`identity@root_scope@resource_id` in GCP. It is the import id.",
+				Computed: true,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
@@ -259,6 +260,15 @@ func (r *quarantinedIdentityResource) Create(ctx context.Context, req resource.C
 		resp.Diagnostics.Append(quarantineBusy(target.ResourceID))
 		return
 	case quarantineCreateAdopt:
+		if elsewhere := quarantinedElsewhere(state, target); elsewhere != "" {
+			resp.Diagnostics.AddAttributeError(path.Root("resource_id"),
+				"Identity is already quarantined somewhere else",
+				fmt.Sprintf("%s is in quarantine at %s, not in %s. The platform holds an identity in "+
+					"quarantine once for the whole organization, so it cannot be quarantined here as "+
+					"well. Set resource_id to where it is quarantined, or release it there first.",
+					target.ResourceID, elsewhere, plan.ResourceID.ValueString()))
+			return
+		}
 	case quarantineCreateApply:
 		tflog.Info(ctx, "quarantining identity", map[string]any{"identity": target.ResourceID, "scope": target.Scope})
 		change, err := r.api.QuarantineIdentity(ctx, rootScope, target)
@@ -308,7 +318,9 @@ func (r *quarantinedIdentityResource) Read(ctx context.Context, req resource.Rea
 		resp.Diagnostics.Append(diagnoseAPIError("Unable to read quarantine", err)...)
 		return
 	}
-	if current.Quarantined == nil {
+	// One quarantined in another project is not this resource's: see
+	// quarantinedElsewhere.
+	if current.Quarantined == nil || quarantinedElsewhere(current, target) != "" {
 		tflog.Info(ctx, "identity is no longer quarantined, removing from state",
 			map[string]any{"identity": target.ResourceID})
 		resp.State.RemoveResource(ctx)
@@ -352,6 +364,12 @@ func (r *quarantinedIdentityResource) Delete(ctx context.Context, req resource.D
 	current, err := r.api.QuarantineState(ctx, rootScope, target.ResourceID)
 	if err != nil {
 		resp.Diagnostics.Append(diagnoseAPIError("Unable to read quarantine", err)...)
+		return
+	}
+
+	if quarantinedElsewhere(current, target) != "" {
+		tflog.Info(ctx, "identity is quarantined in another project; nothing here to release",
+			map[string]any{"identity": target.ResourceID})
 		return
 	}
 
@@ -442,8 +460,27 @@ func parseQuarantinedIdentityImportID(id string) (identity, rootScope, resourceI
 	return identity, rootScope, resourceID, nil
 }
 
+// quarantinedIdentityID is the id the resource can be imported by. An AWS ARN
+// names its account; a GCP principal does not name its project, so the project
+// is part of the id.
 func quarantinedIdentityID(m quarantinedIdentityModel) string {
-	return m.Identity.ValueString() + importSeparator + m.RootScope.ValueString()
+	id := m.Identity.ValueString() + importSeparator + m.RootScope.ValueString()
+	if strings.HasPrefix(m.RootScope.ValueString(), "gcp/") {
+		id += importSeparator + m.ResourceID.ValueString()
+	}
+	return id
+}
+
+// quarantinedElsewhere returns where the identity is quarantined when that is
+// not the account or project the target names. The platform holds an identity
+// once for the organization and finds it by id alone, so without this a GCP
+// service account quarantined in one project would be adopted, and later
+// released, by a resource declared for another.
+func quarantinedElsewhere(state *client.QuarantineState, target client.QuarantineTarget) string {
+	if state.Quarantined == nil || scopeResourceID(state.Quarantined.Scope) == target.Account {
+		return ""
+	}
+	return state.Quarantined.Scope
 }
 
 func applyQuarantineState(m *quarantinedIdentityModel, state *client.QuarantineState) {

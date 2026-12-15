@@ -88,7 +88,7 @@ resource "sonrai_quarantined_identity" "old_pipeline" {
 
 ### Read-Only
 
-- `id` (String) Identifier of the form `identity@root_scope`.
+- `id` (String) Identifier of the form `identity@root_scope` in AWS, and `identity@root_scope@resource_id` in GCP. It is the import id.
 - `name` (String) Name the platform lists the identity under.
 - `quarantined_on` (String) When the identity went into quarantine, in RFC 3339.
 - `scope` (String) Canonical scope path of the identity's account, recomputed on every read.

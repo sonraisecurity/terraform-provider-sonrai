@@ -1683,7 +1683,11 @@ Applying a quarantine or a release discards any other quarantine change the
 same Sonrai identity has staged in the console and not deployed.
 
 Import with `identity@root_scope` in AWS, and
-`identity@root_scope@resource_id` in GCP.
+`identity@root_scope@resource_id` in GCP. That is also the resource's `id`.
+
+The platform holds an identity in quarantine once for the whole organization.
+A GCP service account already quarantined in another project than the one
+`resource_id` names is not adopted: the apply fails and says where it is.
 
 #### Alongside auto-quarantine
 
@@ -1721,7 +1725,7 @@ root in one step. It is the console's *Quarantine all*. AWS and GCP.
 | `triggers` | map(string) | optional | Arbitrary values; a change to any runs the sweep again. |
 | `release_on_destroy` | bool | optional | Whether destroy releases everything quarantined under the scope. Defaults to false. |
 | `scope` | string | computed | Canonical scope path `resource_id` resolved to. |
-| `quarantined_count` | number | computed | How many identities the last sweep quarantined. |
+| `quarantined_count` | number | computed | How many more identities were in quarantine under the scope after the last sweep than before it. |
 
 ```hcl
 resource "sonrai_zombie_quarantine" "sandbox" {
@@ -1745,16 +1749,25 @@ submission, and in AWS it needs at least one control deployed first.
 
 The sweep keeps no list of what it quarantined, so there is nothing in state
 to drift. `sonrai_quarantined_identities` lists what is quarantined under the
-scope, and `quarantined_count` says how many the last run added. Zero is
-normal: it means nothing was unused, or everything unused was already
-quarantined.
+scope, and `quarantined_count` says how many the last run added. The provider
+counts what is in quarantine under the scope before the sweep and again once
+the platform has applied it, and records the difference; it does not record
+the number the platform says it took on, and warns when fewer were added than
+that. Zero is normal: it means nothing was unused, or everything unused was
+already quarantined.
 
 Destroying the resource forgets the sweep and leaves every identity in
 quarantine. With `release_on_destroy = true` it instead releases **everything**
 quarantined under the scope, whoever quarantined it: from the console, by
-auto-quarantine, or by a `sonrai_quarantined_identity`. The release is refused
-when another scope's path begins with this one's, since the platform would
-release that scope's identities as well.
+auto-quarantine, or by a `sonrai_quarantined_identity`. One of those
+quarantines its identity again on its next apply, so do not point a releasing
+sweep at a scope whose identities other resources hold.
+
+The destroy lists what is quarantined under the scope, releases exactly those
+identities by id, and reads the scope back. It fails, keeping the resource in
+state, if any of them is still quarantined. An identity quarantined while the
+destroy runs is not released. A scope holding more than 20,000 quarantined
+identities is too many to list, and the destroy is refused.
 
 ### `sonrai_cpf_config`
 

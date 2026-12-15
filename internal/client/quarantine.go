@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -74,14 +75,18 @@ mutation quarantineZombiesAtScope($input: QuarantineZombiesAtScopeInput!) {
   }
 }`
 
-const reanimateZombiesAtScopeMutation = `
-mutation reanimateZombiesAtScope($input: QuarantineZombiesAtScopeInput!) {
-  ReanimateZombiesAtScope(input: $input) {
-    success
-    count
-    transactionId
-  }
+const quarantinedCountQuery = `
+query quarantinedCount($at: IdentitiesInQuarantineFilter, $under: IdentitiesInQuarantineFilter) {
+  at: IdentitiesInQuarantine(where: $at) { count }
+  under: IdentitiesInQuarantine(where: $under) { count }
 }`
+
+// How many identities one release carries. Each batch is one transaction, and
+// the platform runs them one at a time for a root.
+const quarantineReleaseBatch = 500
+
+// errQuarantineListTooLong marks a listing that hit the page cap.
+var errQuarantineListTooLong = errors.New("refusing to report a partial list")
 
 // QuarantinedIdentity is one identity the platform holds in quarantine.
 type QuarantinedIdentity struct {
@@ -154,6 +159,10 @@ type QuarantineTarget struct {
 type quarantineSnapshot struct {
 	quarantined []QuarantinedIdentity
 	staged      []StagedQuarantine
+	// tooLong is set in place of the lists when there were too many to read.
+	// It is kept in the snapshot so that it is shared like one: every identity
+	// under the root would otherwise page to the cap again to learn the same.
+	tooLong error
 }
 
 // QuarantinedIdentities lists the identities in quarantine at scope and
@@ -181,13 +190,17 @@ func (c *Client) StagedQuarantines(ctx context.Context, scope string) ([]StagedQ
 // While reads are shared, every identity under a root is answered from one
 // listing of that root. After a write that sharing is off, and listing a whole
 // organization to answer for one identity would be wasteful, so the identity
-// is asked for by id.
+// is asked for by id. It is asked for by id as well when the root holds more
+// than a listing will return, which auto-quarantine can bring about.
 func (c *Client) QuarantineState(ctx context.Context, rootScope, resourceID string) (*QuarantineState, error) {
 	var snapshot quarantineSnapshot
 	var err error
-	if c.cache.enabled() {
+	byID := !c.cache.enabled()
+	if !byID {
 		snapshot, err = c.quarantineUnder(ctx, rootScope)
-	} else {
+		byID = errors.Is(err, errQuarantineListTooLong)
+	}
+	if byID {
 		snapshot, err = c.fetchQuarantine(ctx, rootScope, resourceID)
 	}
 	if err != nil {
@@ -212,12 +225,20 @@ func (c *Client) QuarantineState(ctx context.Context, rootScope, resourceID stri
 
 func (c *Client) quarantineUnder(ctx context.Context, scope string) (quarantineSnapshot, error) {
 	cached, err := c.cache.get(ctx, cacheKey("quarantine", scope), func(ctx context.Context) (any, error) {
-		return c.fetchQuarantine(ctx, scope, "")
+		snapshot, err := c.fetchQuarantine(ctx, scope, "")
+		if errors.Is(err, errQuarantineListTooLong) {
+			return quarantineSnapshot{tooLong: err}, nil
+		}
+		return snapshot, err
 	})
 	if err != nil {
 		return quarantineSnapshot{}, err
 	}
-	return cached.(quarantineSnapshot), nil
+	snapshot := cached.(quarantineSnapshot)
+	if snapshot.tooLong != nil {
+		return quarantineSnapshot{}, snapshot.tooLong
+	}
+	return snapshot, nil
 }
 
 // fetchQuarantine reads the quarantined and staged identities at or under
@@ -305,8 +326,8 @@ func pageQuarantine(scope string, fetch func(limit, offset int) (int, error)) er
 			return nil
 		}
 	}
-	return fmt.Errorf("more than %d quarantine entries under %q; refusing to report a partial list",
-		quarantinePageSize*quarantineMaxPages, scope)
+	return fmt.Errorf("more than %d quarantine entries under %q: %w",
+		quarantinePageSize*quarantineMaxPages, scope, errQuarantineListTooLong)
 }
 
 // scopeWithin reports whether scope is parent or beneath it.
@@ -337,7 +358,7 @@ type QuarantineChange struct {
 // The platform discards every undeployed quarantine change the caller has
 // staged, in the console or elsewhere, whenever it applies one directly.
 func (c *Client) QuarantineIdentity(ctx context.Context, rootScope string, target QuarantineTarget) (*QuarantineChange, error) {
-	return c.changeQuarantineStatus(ctx, rootScope, QuarantineActionAdd, target)
+	return c.changeQuarantineStatus(ctx, rootScope, QuarantineActionAdd, []QuarantineTarget{target})
 }
 
 // ReleaseIdentity releases target from quarantine, with the same caveats as
@@ -346,17 +367,33 @@ func (c *Client) QuarantineIdentity(ctx context.Context, rootScope string, targe
 // A release is applied directly and never staged: a control submission claims
 // a staged release and completes without applying it.
 func (c *Client) ReleaseIdentity(ctx context.Context, rootScope string, target QuarantineTarget) (*QuarantineChange, error) {
-	return c.changeQuarantineStatus(ctx, rootScope, QuarantineActionRemove, target)
+	return c.changeQuarantineStatus(ctx, rootScope, QuarantineActionRemove, []QuarantineTarget{target})
 }
 
-func (c *Client) changeQuarantineStatus(ctx context.Context, rootScope, action string, target QuarantineTarget) (*QuarantineChange, error) {
+func (c *Client) changeQuarantineStatus(ctx context.Context, rootScope, action string, targets []QuarantineTarget) (*QuarantineChange, error) {
 	// A release with no identities is how the platform is told to release
 	// everything under the root.
-	if target.ResourceID == "" || target.Scope == "" {
-		return nil, fmt.Errorf("refusing to change quarantine without an identity and its scope")
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("refusing to change quarantine without an identity")
 	}
 	if rootScope == "" {
 		return nil, fmt.Errorf("refusing to change quarantine without a root scope")
+	}
+	identities := make([]map[string]any, 0, len(targets))
+	for _, target := range targets {
+		if target.ResourceID == "" || target.Scope == "" {
+			return nil, fmt.Errorf("refusing to change quarantine without an identity and its scope")
+		}
+		if !scopeWithin(target.Scope, rootScope) {
+			return nil, fmt.Errorf("refusing to change quarantine for %s: its scope %q is not under %q",
+				target.ResourceID, target.Scope, rootScope)
+		}
+		identities = append(identities, map[string]any{
+			"resourceId": target.ResourceID,
+			"account":    target.Account,
+			"scope":      target.Scope,
+			"name":       target.Name,
+		})
 	}
 
 	var out struct {
@@ -370,12 +407,7 @@ func (c *Client) changeQuarantineStatus(ctx context.Context, rootScope, action s
 		} `json:"ChangeQuarantineStatus"`
 	}
 	vars := map[string]any{"input": map[string]any{
-		"identities": []map[string]any{{
-			"resourceId": target.ResourceID,
-			"account":    target.Account,
-			"scope":      target.Scope,
-			"name":       target.Name,
-		}},
+		"identities":  identities,
 		"action":      action,
 		"rootScope":   rootScope,
 		"forceStaged": false,
@@ -384,7 +416,7 @@ func (c *Client) changeQuarantineStatus(ctx context.Context, rootScope, action s
 		return nil, err
 	}
 	if !out.ChangeQuarantineStatus.Success {
-		return nil, fmt.Errorf("ChangeQuarantineStatus reported failure for %s", target.ResourceID)
+		return nil, fmt.Errorf("ChangeQuarantineStatus reported failure for %s", targets[0].ResourceID)
 	}
 	change := &QuarantineChange{
 		Count:         int(out.ChangeQuarantineStatus.Count),
@@ -448,74 +480,99 @@ func (c *Client) QuarantineZombies(ctx context.Context, scope string, days int64
 	}, nil
 }
 
-// ReleaseZombies releases every identity in quarantine at or under scope,
-// whoever quarantined it.
-//
-// The platform matches scopes by plain prefix here, so this must only be
-// called once QuarantinedOutside has come back empty for the same scope.
-func (c *Client) ReleaseZombies(ctx context.Context, scope string) (*QuarantineChange, error) {
+// QuarantinedCount returns how many identities are in quarantine at scope and
+// beneath it. It asks the platform to count, so it has no upper limit and is
+// never answered from a shared read.
+func (c *Client) QuarantinedCount(ctx context.Context, scope string) (int, error) {
 	if scope == "" {
-		return nil, fmt.Errorf("refusing to release quarantined identities without a scope")
+		return 0, fmt.Errorf("refusing to count quarantined identities without a scope")
 	}
 	var out struct {
-		ReanimateZombiesAtScope struct {
-			Success       bool   `json:"success"`
-			Count         int64  `json:"count"`
-			TransactionID string `json:"transactionId"`
-		} `json:"ReanimateZombiesAtScope"`
+		At    struct{ Count int64 } `json:"at"`
+		Under struct{ Count int64 } `json:"under"`
 	}
-	vars := map[string]any{"input": map[string]any{
-		"scope": scope,
-		// Required by the shared input type and ignored by a release.
-		"daysSinceLastLogin": 1,
-		"forceStaged":        false,
-	}}
-	if err := c.ExecuteOnce(ctx, reanimateZombiesAtScopeMutation, vars, &out); err != nil {
-		return nil, err
+	vars := map[string]any{
+		"at": map[string]any{"scope": map[string]any{"op": "EQ", "value": scope}},
+		// The separator keeps out a sibling whose id begins with this one's.
+		"under": map[string]any{"scope": map[string]any{"op": "STARTS_WITH", "value": scope + "/"}},
 	}
-	if !out.ReanimateZombiesAtScope.Success {
-		return nil, fmt.Errorf("ReanimateZombiesAtScope reported failure at %s", scope)
+	if err := c.Execute(ctx, quarantinedCountQuery, vars, &out); err != nil {
+		return 0, err
 	}
-	return &QuarantineChange{
-		Count:         int(out.ReanimateZombiesAtScope.Count),
-		TransactionID: out.ReanimateZombiesAtScope.TransactionID,
-	}, nil
+	return int(out.At.Count + out.Under.Count), nil
 }
 
-// QuarantinedOutside returns the identities the platform's release at scope
-// would catch that are not at or under it: those of a sibling whose id begins
-// with this scope's.
+// QuarantineRelease is the result of releasing everything under a scope.
+type QuarantineRelease struct {
+	// Found is how many identities were in quarantine under the scope.
+	Found int
+	// Remaining are those that were asked to be released and are still in
+	// quarantine once the platform reported each release done.
+	Remaining []QuarantinedIdentity
+	// TransactionIDs are the transactions that applied the release.
+	TransactionIDs []string
+}
+
+// ReleaseQuarantinedUnder releases every identity in quarantine at scope and
+// beneath it, whoever quarantined it, waits for each release to be applied,
+// and reads the scope back.
 //
-// The filter is the platform's own for that release, a case-insensitive
-// pattern match on the scope followed by anything, so what comes back is what
-// it would release. Asking with a stricter filter would miss what the pattern
-// lets through.
-func (c *Client) QuarantinedOutside(ctx context.Context, scope string) ([]QuarantinedIdentity, error) {
-	where := map[string]any{"scope": map[string]any{"op": "ILIKE", "value": scope + "%"}}
-	var matching []QuarantinedIdentity
-	err := pageQuarantine(scope, func(limit, offset int) (int, error) {
-		var out struct {
-			IdentitiesInQuarantine struct {
-				Items []QuarantinedIdentity `json:"items"`
-			} `json:"IdentitiesInQuarantine"`
-		}
-		vars := map[string]any{"where": where, "limit": limit, "offset": offset}
-		if err := c.Execute(ctx, identitiesInQuarantineQuery, vars, &out); err != nil {
-			return 0, err
-		}
-		matching = append(matching, out.IdentitiesInQuarantine.Items...)
-		return len(out.IdentitiesInQuarantine.Items), nil
-	})
+// It names each identity it releases. The platform's own release-at-scope
+// picks by matching the start of the scope path, which also takes a sibling
+// whose id begins with this scope's; listing first and naming exactly what was
+// found under the scope cannot.
+//
+// A failure part of the way leaves the earlier batches released.
+func (c *Client) ReleaseQuarantinedUnder(ctx context.Context, rootScope, scope string, timeout time.Duration) (*QuarantineRelease, error) {
+	if scope == "" || rootScope == "" {
+		return nil, fmt.Errorf("refusing to release quarantined identities without a scope and its root")
+	}
+	if !scopeWithin(scope, rootScope) {
+		return nil, fmt.Errorf("refusing to release under %q, which is not under %q", scope, rootScope)
+	}
+	before, err := c.fetchQuarantine(ctx, scope, "")
 	if err != nil {
 		return nil, err
 	}
-	var outside []QuarantinedIdentity
-	for _, item := range matching {
-		if !scopeWithin(item.Scope, scope) {
-			outside = append(outside, item)
+	release := &QuarantineRelease{Found: len(before.quarantined)}
+	asked := make(map[string]struct{}, len(before.quarantined))
+	for start := 0; start < len(before.quarantined); start += quarantineReleaseBatch {
+		end := min(start+quarantineReleaseBatch, len(before.quarantined))
+		targets := make([]QuarantineTarget, 0, end-start)
+		for _, identity := range before.quarantined[start:end] {
+			targets = append(targets, QuarantineTarget{
+				ResourceID: identity.ResourceID,
+				Account:    identity.Account,
+				Scope:      identity.Scope,
+				Name:       identity.Name,
+			})
+			asked[identity.ResourceID] = struct{}{}
+		}
+		change, err := c.changeQuarantineStatus(ctx, rootScope, QuarantineActionRemove, targets)
+		if err != nil {
+			return release, err
+		}
+		if change.TransactionID != "" {
+			release.TransactionIDs = append(release.TransactionIDs, change.TransactionID)
+		}
+		if _, err := c.WaitForQuarantineChange(ctx, change, timeout); err != nil {
+			return release, err
 		}
 	}
-	return outside, nil
+	if release.Found == 0 {
+		return release, nil
+	}
+
+	after, err := c.fetchQuarantine(ctx, scope, "")
+	if err != nil {
+		return release, err
+	}
+	for _, identity := range after.quarantined {
+		if _, ok := asked[identity.ResourceID]; ok {
+			release.Remaining = append(release.Remaining, identity)
+		}
+	}
+	return release, nil
 }
 
 var (

@@ -73,11 +73,11 @@ output "quarantined_by_the_last_sweep" {
 ### Optional
 
 - `days_since_last_used` (Number) How many days an identity must have gone unused to be quarantined. Defaults to the organization's Zombie Threshold (`zombie_threshold_days`) as it stands each time the sweep runs, which is what the console uses. Changing it runs the sweep again.
-- `release_on_destroy` (Boolean) Whether destroying the resource releases what is quarantined under the scope. Defaults to false. **When true, destroy releases every quarantined identity under the scope**, including ones this resource never quarantined: those quarantined from the console, by auto-quarantine, or by a `sonrai_quarantined_identity`.
+- `release_on_destroy` (Boolean) Whether destroying the resource releases what is quarantined under the scope. Defaults to false. **When true, destroy releases every quarantined identity under the scope**, including ones this resource never quarantined: those quarantined from the console, by auto-quarantine, or by a `sonrai_quarantined_identity`, which quarantines its identity again on the next apply. The destroy lists what is quarantined under the scope, releases exactly those identities, and fails if any is still quarantined afterwards.
 - `triggers` (Map of String) Arbitrary values that run the sweep again when any of them changes.
 
 ### Read-Only
 
 - `id` (String) Identifier of the form `root_scope@resource_id`.
-- `quarantined_count` (Number) How many identities the last sweep quarantined. Zero when nothing under the scope was unused, or everything unused was already quarantined.
+- `quarantined_count` (Number) How many more identities were in quarantine under the scope after the last sweep than before it, read back once the platform had applied the sweep. Zero when nothing under the scope was unused, or everything unused was already quarantined.
 - `scope` (String) Canonical scope path `resource_id` resolved to, recomputed on every read.

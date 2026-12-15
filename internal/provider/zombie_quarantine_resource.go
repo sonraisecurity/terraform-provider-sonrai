@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -133,7 +134,9 @@ func (r *zombieQuarantineResource) Schema(_ context.Context, _ resource.SchemaRe
 					"under the scope. Defaults to false. **When true, destroy releases every " +
 					"quarantined identity under the scope**, including ones this resource never " +
 					"quarantined: those quarantined from the console, by auto-quarantine, or by a " +
-					"`sonrai_quarantined_identity`.",
+					"`sonrai_quarantined_identity`, which quarantines its identity again on the next " +
+					"apply. The destroy lists what is quarantined under the scope, releases exactly " +
+					"those identities, and fails if any is still quarantined afterwards.",
 				Optional: true,
 				Computed: true,
 				Default:  booldefault.StaticBool(false),
@@ -143,9 +146,10 @@ func (r *zombieQuarantineResource) Schema(_ context.Context, _ resource.SchemaRe
 				Computed:            true,
 			},
 			"quarantined_count": schema.Int64Attribute{
-				MarkdownDescription: "How many identities the last sweep quarantined. Zero when " +
-					"nothing under the scope was unused, or everything unused was already " +
-					"quarantined.",
+				MarkdownDescription: "How many more identities were in quarantine under the scope " +
+					"after the last sweep than before it, read back once the platform had applied " +
+					"the sweep. Zero when nothing under the scope was unused, or everything unused " +
+					"was already quarantined.",
 				Computed: true,
 			},
 		},
@@ -280,34 +284,35 @@ func (r *zombieQuarantineResource) Delete(ctx context.Context, req resource.Dele
 		return
 	}
 
-	// The platform picks what to release by matching the start of each scope
-	// path, so a sibling whose id begins with this one's would be released
-	// with it.
-	outside, err := r.api.QuarantinedOutside(ctx, scope)
-	if err != nil {
-		resp.Diagnostics.Append(diagnoseAPIError("Unable to read quarantine", err)...)
-		return
-	}
-	if len(outside) > 0 {
-		resp.Diagnostics.AddError(
-			"Releasing here would release identities outside the scope",
-			fmt.Sprintf("%s is also the start of the path of another scope, %s, which has "+
-				"quarantined identities. The platform would release those too. Nothing was released. "+
-				"Release the identities under %s individually, or set release_on_destroy to false.",
-				scope, outside[0].Scope, scope),
-		)
-		return
-	}
-
 	tflog.Warn(ctx, "releasing every quarantined identity", map[string]any{"scope": scope})
-	change, err := r.api.ReleaseZombies(ctx, scope)
+	release, err := r.api.ReleaseQuarantinedUnder(ctx, state.RootScope.ValueString(), scope, quarantineChangeTimeout)
+	resp.Diagnostics.Append(zombieReleaseDiagnostics(scope, release, err)...)
+}
+
+// zombieReleaseDiagnostics reports a release under scope that did not finish
+// or left identities behind. Either keeps the resource in state, so the next
+// destroy tries again.
+func zombieReleaseDiagnostics(scope string, release *client.QuarantineRelease, err error) diag.Diagnostics {
+	var diags diag.Diagnostics
 	if err != nil {
-		resp.Diagnostics.Append(diagnoseAPIError("Unable to release the identities from quarantine", err)...)
-		return
+		detail := fmt.Sprintf("The identities under %s were not all released: %s", scope, err)
+		if release != nil && len(release.TransactionIDs) > 0 {
+			detail += fmt.Sprintf("\n\nThe platform accepted part of the release, in transaction %s. "+
+				"Run terraform destroy again: it releases whatever is still quarantined under the scope.",
+				strings.Join(release.TransactionIDs, ", "))
+		}
+		diags.AddError("Unable to release the identities from quarantine", detail)
+		return diags
 	}
-	if _, err := r.api.WaitForQuarantineChange(ctx, change, quarantineChangeTimeout); err != nil {
-		resp.Diagnostics.Append(quarantineNotConfirmed("release", "the identities under "+scope, change, err))
+	if len(release.Remaining) > 0 {
+		diags.AddError(
+			"Identities are still quarantined",
+			fmt.Sprintf("The platform reported the release of %d identities under %s as done, and %d "+
+				"of them are still in quarantine, %s among them. Run terraform destroy again.",
+				release.Found, scope, len(release.Remaining), release.Remaining[0].ResourceID),
+		)
 	}
+	return diags
 }
 
 // sweep quarantines everything unused under the scope and records the result
@@ -338,18 +343,57 @@ func (r *zombieQuarantineResource) sweep(ctx context.Context, m *zombieQuarantin
 		}
 	}
 
+	before, err := r.api.QuarantinedCount(ctx, scope)
+	if err != nil {
+		diags.Append(diagnoseAPIError("Unable to read quarantine", err)...)
+		return diags
+	}
+
 	tflog.Info(ctx, "quarantining unused identities", map[string]any{"scope": scope, "days": days})
 	change, err := r.api.QuarantineZombies(ctx, scope, days)
 	if err != nil {
 		diags.Append(quarantineRefused("Unable to quarantine the unused identities", m.RootScope.ValueString(), err)...)
 		return diags
 	}
-	if _, err := r.api.WaitForQuarantineChange(ctx, change, quarantineChangeTimeout); err != nil {
+	outcome, err := r.api.WaitForQuarantineChange(ctx, change, quarantineChangeTimeout)
+	if err != nil {
 		diags.Append(quarantineNotConfirmed("quarantine", "the unused identities under "+scope, change, err))
 		return diags
 	}
+	after, err := r.api.QuarantinedCount(ctx, scope)
+	if err != nil {
+		diags.Append(diagnoseAPIError("Unable to read quarantine back", err)...)
+		return diags
+	}
 
+	added := zombieSweepAdded(before, after)
+	if shortfall := sweepShortfall(scope, change.Count, added, outcome); shortfall != nil {
+		diags.Append(shortfall)
+	}
 	m.DaysSinceLastUsed = types.Int64Value(days)
-	m.QuarantinedCount = types.Int64Value(int64(change.Count))
+	m.QuarantinedCount = types.Int64Value(int64(added))
 	return diags
+}
+
+// zombieSweepAdded is how many more identities are in quarantine under the
+// scope after a sweep than before it. The platform's own count is how many it
+// took on, not how many it applied, so it is not what is recorded.
+func zombieSweepAdded(before, after int) int {
+	return max(after-before, 0)
+}
+
+// sweepShortfall warns when fewer identities ended up in quarantine than the
+// platform took on. It is a warning: the sweep ran, and what it left out may
+// be an identity released again in the meantime.
+func sweepShortfall(scope string, submitted, added int, outcome string) diag.Diagnostic {
+	if added >= submitted {
+		return nil
+	}
+	return diag.NewWarningDiagnostic(
+		"Fewer identities were quarantined than the sweep took on",
+		fmt.Sprintf("The platform took on %d unused identities under %s, and %d more are in quarantine "+
+			"than before the sweep. quarantined_count records the %d. The platform reports success for "+
+			"an identity it then cannot quarantine.%s",
+			submitted, scope, added, added, quarantineOutcome(outcome)),
+	)
 }
