@@ -205,3 +205,24 @@ func TestSplitThirdPartyAccessID(t *testing.T) {
 		}
 	}
 }
+
+func TestBlockedOnlyByMode(t *testing.T) {
+	cases := map[string]struct {
+		want   string
+		access client.ThirdPartyAccess
+		expect bool
+	}{
+		"unseen in a blocked account":          {"blocked", client.ThirdPartyAccess{Status: client.ThirdPartyBlocked, FromMode: true}, true},
+		"listed and blocked":                   {"blocked", client.ThirdPartyAccess{Status: client.ThirdPartyBlocked}, false},
+		"unseen in a granted account":          {"blocked", client.ThirdPartyAccess{Status: client.ThirdPartyGranted, FromMode: true}, false},
+		"pre-approved in a blocked account":    {"granted", client.ThirdPartyAccess{Status: client.ThirdPartyBlocked, FromMode: true}, false},
+		"granted, unseen in a granted account": {"granted", client.ThirdPartyAccess{Status: client.ThirdPartyGranted, FromMode: true}, false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			if got := blockedOnlyByMode(tc.want, &tc.access); got != tc.expect {
+				t.Errorf("got %v, want %v", got, tc.expect)
+			}
+		})
+	}
+}

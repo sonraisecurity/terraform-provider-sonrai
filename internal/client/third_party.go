@@ -107,6 +107,9 @@ type ThirdPartyAccess struct {
 	Status      string
 	Pending     bool
 	DisplayOnly bool
+	// FromMode marks an access inferred from the scope's mode because the
+	// scope does not list the third party.
+	FromMode bool
 }
 
 // ThirdPartyMode reads the third-party mode at scope.
@@ -244,7 +247,7 @@ func (c *Client) ThirdPartyAccess(ctx context.Context, scope, thirdPartyID strin
 	if err != nil {
 		return nil, err
 	}
-	access := &ThirdPartyAccess{Name: name, Pending: mode.Pending}
+	access := &ThirdPartyAccess{Name: name, Pending: mode.Pending, FromMode: true}
 	switch mode.State {
 	case ThirdPartyModeGranted:
 		access.Status = ThirdPartyGranted
