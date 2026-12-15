@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
@@ -355,7 +356,7 @@ func (r *zombieQuarantineResource) quarantineAll(ctx context.Context, m *zombieQ
 		diags.Append(quarantineRefused("Unable to quarantine the unused identities", m.RootScope.ValueString(), err)...)
 		return diags
 	}
-	outcome, err := r.api.WaitForQuarantineChange(ctx, change, quarantineChangeTimeout)
+	outcome, err := r.api.WaitForQuarantineChange(ctx, change, quarantineAllTimeout(change.Count))
 	if err != nil {
 		diags.Append(quarantineNotConfirmed("quarantine", "the unused identities under "+scope, change, err))
 		return diags
@@ -373,6 +374,14 @@ func (r *zombieQuarantineResource) quarantineAll(ctx context.Context, m *zombieQ
 	m.DaysSinceLastUsed = types.Int64Value(days)
 	m.QuarantinedCount = types.Int64Value(int64(added))
 	return diags
+}
+
+// quarantineAllTimeout is how long to wait for a transaction covering count
+// identities. The platform applies them one after another, at around fourteen
+// a second, so a large organization takes hours; this allows for a third of
+// that rate on top of the wait for a turn.
+func quarantineAllTimeout(count int) time.Duration {
+	return quarantineChangeTimeout + time.Duration(count)*200*time.Millisecond
 }
 
 // zombiesAdded is how many more identities are in quarantine under the

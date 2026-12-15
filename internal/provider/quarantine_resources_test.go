@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -413,5 +414,15 @@ func TestQuarantinedIdentityIDIsTheImportID(t *testing.T) {
 			t.Errorf("id %q does not import back to the resource: %q, %q, %q, %v",
 				quarantinedIdentityID(m), identity, rootScope, resourceID, err)
 		}
+	}
+}
+
+func TestQuarantineAllTimeoutAllowsForLargeOrganizations(t *testing.T) {
+	if got := quarantineAllTimeout(0); got != quarantineChangeTimeout {
+		t.Errorf("nothing to apply should wait only for a turn, got %s", got)
+	}
+	// Fourteen a second was measured; anything near it must not time out.
+	if got := quarantineAllTimeout(250_000); got < 10*time.Hour {
+		t.Errorf("250,000 identities take about five hours, and the wait is only %s", got)
 	}
 }

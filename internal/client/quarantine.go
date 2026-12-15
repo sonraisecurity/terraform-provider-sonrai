@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -16,18 +17,25 @@ const (
 	QuarantineActionRemove = "REMOVE"
 )
 
-// The page cap exists only so a misbehaving API cannot make the loop run
-// forever. Reaching it is an error: a truncated list would read as a complete
-// one, and an identity missing from it would be planned for quarantine again.
 const (
-	quarantinePageSize = 500
-	quarantineMaxPages = 40
+	// The platform puts every row a request matches in one message between its
+	// own services, which is limited to a few megabytes, so nothing here may
+	// ask for an unbounded number. That includes asking only for a count.
+	quarantinePageSize = 2000
+	// The page cap exists only so a misbehaving API cannot make the loop run
+	// forever. Reaching it is an error: a truncated list would read as a
+	// complete one. It allows a million entries, several times what the largest
+	// organizations hold.
+	quarantineMaxPages = 500
+	// How much of a root is listed to answer for single identities under it.
+	// Past this, asking for each by id is cheaper than listing the root.
+	quarantineSharedPages = 3
 )
 
 const identitiesInQuarantineQuery = `
-query identitiesInQuarantine($where: IdentitiesInQuarantineFilter, $limit: Long, $offset: Long) {
+query identitiesInQuarantine($where: IdentitiesInQuarantineFilter, $limit: Long) {
   IdentitiesInQuarantine(where: $where) {
-    items(orderBy: [{resourceId: {order: ASC}}, {scope: {order: ASC}}], limit: $limit, offset: $offset) {
+    items(orderBy: [{resourceId: {order: ASC}}], limit: $limit) {
       resourceId
       name
       account
@@ -75,10 +83,14 @@ mutation quarantineZombiesAtScope($input: QuarantineZombiesAtScopeInput!) {
   }
 }`
 
-const quarantinedCountQuery = `
-query quarantinedCount($at: IdentitiesInQuarantineFilter, $under: IdentitiesInQuarantineFilter) {
-  at: IdentitiesInQuarantine(where: $at) { count }
-  under: IdentitiesInQuarantine(where: $under) { count }
+const quarantinedScopesQuery = `
+query quarantinedScopes($where: IdentitiesInQuarantineFilter, $limit: Long) {
+  IdentitiesInQuarantine(where: $where) {
+    items(orderBy: [{resourceId: {order: ASC}}], limit: $limit) {
+      resourceId
+      scope
+    }
+  }
 }`
 
 // How many identities one release carries. Each batch is one transaction, and
@@ -168,7 +180,7 @@ type quarantineSnapshot struct {
 // QuarantinedIdentities lists the identities in quarantine at scope and
 // everything beneath it, sorted by id.
 func (c *Client) QuarantinedIdentities(ctx context.Context, scope string) ([]QuarantinedIdentity, error) {
-	snapshot, err := c.quarantineUnder(ctx, scope)
+	snapshot, err := c.quarantineUnder(ctx, scope, quarantineMaxPages)
 	if err != nil {
 		return nil, err
 	}
@@ -178,7 +190,7 @@ func (c *Client) QuarantinedIdentities(ctx context.Context, scope string) ([]Qua
 // StagedQuarantines lists the undeployed quarantine changes at scope and
 // everything beneath it, whoever staged them.
 func (c *Client) StagedQuarantines(ctx context.Context, scope string) ([]StagedQuarantine, error) {
-	snapshot, err := c.quarantineUnder(ctx, scope)
+	snapshot, err := c.quarantineUnder(ctx, scope, quarantineMaxPages)
 	if err != nil {
 		return nil, err
 	}
@@ -191,17 +203,18 @@ func (c *Client) StagedQuarantines(ctx context.Context, scope string) ([]StagedQ
 // listing of that root. After a write that sharing is off, and listing a whole
 // organization to answer for one identity would be wasteful, so the identity
 // is asked for by id. It is asked for by id as well when the root holds more
-// than a listing will return, which auto-quarantine can bring about.
+// than a few pages: an organization can have hundreds of thousands of
+// identities in quarantine and a configuration name a handful of them.
 func (c *Client) QuarantineState(ctx context.Context, rootScope, resourceID string) (*QuarantineState, error) {
 	var snapshot quarantineSnapshot
 	var err error
 	byID := !c.cache.enabled()
 	if !byID {
-		snapshot, err = c.quarantineUnder(ctx, rootScope)
+		snapshot, err = c.quarantineUnder(ctx, rootScope, quarantineSharedPages)
 		byID = errors.Is(err, errQuarantineListTooLong)
 	}
 	if byID {
-		snapshot, err = c.fetchQuarantine(ctx, rootScope, resourceID)
+		snapshot, err = c.fetchQuarantine(ctx, rootScope, resourceID, quarantineMaxPages)
 	}
 	if err != nil {
 		return nil, err
@@ -223,9 +236,10 @@ func (c *Client) QuarantineState(ctx context.Context, rootScope, resourceID stri
 	return state, nil
 }
 
-func (c *Client) quarantineUnder(ctx context.Context, scope string) (quarantineSnapshot, error) {
-	cached, err := c.cache.get(ctx, cacheKey("quarantine", scope), func(ctx context.Context) (any, error) {
-		snapshot, err := c.fetchQuarantine(ctx, scope, "")
+func (c *Client) quarantineUnder(ctx context.Context, scope string, maxPages int) (quarantineSnapshot, error) {
+	key := cacheKey("quarantine", scope, strconv.Itoa(maxPages))
+	cached, err := c.cache.get(ctx, key, func(ctx context.Context) (any, error) {
+		snapshot, err := c.fetchQuarantine(ctx, scope, "", maxPages)
 		if errors.Is(err, errQuarantineListTooLong) {
 			return quarantineSnapshot{tooLong: err}, nil
 		}
@@ -243,39 +257,41 @@ func (c *Client) quarantineUnder(ctx context.Context, scope string) (quarantineS
 
 // fetchQuarantine reads the quarantined and staged identities at or under
 // scope, narrowed to one identity when resourceID is given.
-func (c *Client) fetchQuarantine(ctx context.Context, scope, resourceID string) (quarantineSnapshot, error) {
+func (c *Client) fetchQuarantine(ctx context.Context, scope, resourceID string, maxPages int) (quarantineSnapshot, error) {
 	var snapshot quarantineSnapshot
 
-	quarantined, err := c.quarantinedMatching(ctx, scope, resourceID)
+	quarantined, err := c.quarantinedWithin(ctx, identitiesInQuarantineQuery, scope, resourceID, maxPages)
 	if err != nil {
-		return snapshot, err
+		return quarantineSnapshot{}, err
 	}
-	for _, item := range quarantined {
-		if scopeWithin(item.Scope, scope) {
-			snapshot.quarantined = append(snapshot.quarantined, item)
-		}
-	}
+	snapshot.quarantined = quarantined
 
-	err = pageQuarantine(scope, func(limit, offset int) (int, error) {
+	for page := 0; ; page++ {
+		if page == maxPages {
+			return quarantineSnapshot{}, quarantineTooLong(scope, maxPages)
+		}
 		var out struct {
 			IdentitiesStagedForQuarantine struct {
 				Items []StagedQuarantine `json:"items"`
 			} `json:"IdentitiesStagedForQuarantine"`
 		}
-		vars := map[string]any{"where": quarantineFilter(scope, resourceID), "limit": limit, "offset": offset}
-		if err := c.Execute(ctx, identitiesStagedForQuarantineQuery, vars, &out); err != nil {
-			return 0, err
+		vars := map[string]any{
+			"where": quarantineFilter(scope, resourceID),
+			"limit": quarantinePageSize, "offset": page * quarantinePageSize,
 		}
-		for _, item := range out.IdentitiesStagedForQuarantine.Items {
+		if err := c.Execute(ctx, identitiesStagedForQuarantineQuery, vars, &out); err != nil {
+			return quarantineSnapshot{}, err
+		}
+		items := out.IdentitiesStagedForQuarantine.Items
+		for _, item := range items {
 			if scopeWithin(item.Scope, scope) {
 				item.Action = normalizeStatus(item.Action)
 				snapshot.staged = append(snapshot.staged, item)
 			}
 		}
-		return len(out.IdentitiesStagedForQuarantine.Items), nil
-	})
-	if err != nil {
-		return quarantineSnapshot{}, err
+		if len(items) < quarantinePageSize {
+			break
+		}
 	}
 
 	sort.SliceStable(snapshot.quarantined, func(i, j int) bool {
@@ -284,28 +300,45 @@ func (c *Client) fetchQuarantine(ctx context.Context, scope, resourceID string) 
 	return snapshot, nil
 }
 
-// quarantinedMatching returns every quarantined identity whose scope begins
-// with scope. That is a plain prefix match, so "aws/r-abcd" also returns the
-// rows of a sibling "aws/r-abcd2"; callers decide which side they want.
-func (c *Client) quarantinedMatching(ctx context.Context, scope, resourceID string) ([]QuarantinedIdentity, error) {
-	var all []QuarantinedIdentity
-	err := pageQuarantine(scope, func(limit, offset int) (int, error) {
+// quarantinedWithin returns the quarantined identities at or under scope,
+// narrowed to one when resourceID is given, with the fields query selects.
+//
+// Each page starts after the last id of the one before, which the platform
+// keeps unique. Paging by offset would skip an identity whenever another left
+// quarantine between two pages, and the skipped one would look released.
+func (c *Client) quarantinedWithin(ctx context.Context, query, scope, resourceID string, maxPages int) ([]QuarantinedIdentity, error) {
+	var within []QuarantinedIdentity
+	where := quarantineFilter(scope, resourceID)
+	last := ""
+	for range maxPages {
 		var out struct {
 			IdentitiesInQuarantine struct {
 				Items []QuarantinedIdentity `json:"items"`
 			} `json:"IdentitiesInQuarantine"`
 		}
-		vars := map[string]any{"where": quarantineFilter(scope, resourceID), "limit": limit, "offset": offset}
-		if err := c.Execute(ctx, identitiesInQuarantineQuery, vars, &out); err != nil {
-			return 0, err
+		vars := map[string]any{"where": where, "limit": quarantinePageSize}
+		if err := c.Execute(ctx, query, vars, &out); err != nil {
+			return nil, err
 		}
-		all = append(all, out.IdentitiesInQuarantine.Items...)
-		return len(out.IdentitiesInQuarantine.Items), nil
-	})
-	if err != nil {
-		return nil, err
+		items := out.IdentitiesInQuarantine.Items
+		for _, item := range items {
+			// The filter is a plain prefix match, so "aws/r-abcd" also returns
+			// the rows of a sibling "aws/r-abcd2".
+			if scopeWithin(item.Scope, scope) {
+				within = append(within, item)
+			}
+		}
+		if resourceID != "" || len(items) < quarantinePageSize {
+			return within, nil
+		}
+		next := items[len(items)-1].ResourceID
+		if next == last {
+			return nil, fmt.Errorf("listing quarantine under %q stopped advancing at %s", scope, next)
+		}
+		last = next
+		where["resourceId"] = map[string]any{"op": "GT", "value": last}
 	}
-	return all, nil
+	return nil, quarantineTooLong(scope, maxPages)
 }
 
 func quarantineFilter(scope, resourceID string) map[string]any {
@@ -316,18 +349,9 @@ func quarantineFilter(scope, resourceID string) map[string]any {
 	return where
 }
 
-func pageQuarantine(scope string, fetch func(limit, offset int) (int, error)) error {
-	for page := 0; page < quarantineMaxPages; page++ {
-		count, err := fetch(quarantinePageSize, page*quarantinePageSize)
-		if err != nil {
-			return err
-		}
-		if count < quarantinePageSize {
-			return nil
-		}
-	}
+func quarantineTooLong(scope string, maxPages int) error {
 	return fmt.Errorf("more than %d quarantine entries under %q: %w",
-		quarantinePageSize*quarantineMaxPages, scope, errQuarantineListTooLong)
+		quarantinePageSize*maxPages, scope, errQuarantineListTooLong)
 }
 
 // scopeWithin reports whether scope is parent or beneath it.
@@ -481,25 +505,16 @@ func (c *Client) QuarantineZombies(ctx context.Context, scope string, days int64
 }
 
 // QuarantinedCount returns how many identities are in quarantine at scope and
-// beneath it. It asks the platform to count, so it has no upper limit and is
-// never answered from a shared read.
+// beneath it. It is never answered from a shared read.
+//
+// The platform's own count is the number of rows it returned, so it cannot be
+// asked for without asking for the rows.
 func (c *Client) QuarantinedCount(ctx context.Context, scope string) (int, error) {
 	if scope == "" {
 		return 0, fmt.Errorf("refusing to count quarantined identities without a scope")
 	}
-	var out struct {
-		At    struct{ Count int64 } `json:"at"`
-		Under struct{ Count int64 } `json:"under"`
-	}
-	vars := map[string]any{
-		"at": map[string]any{"scope": map[string]any{"op": "EQ", "value": scope}},
-		// The separator keeps out a sibling whose id begins with this one's.
-		"under": map[string]any{"scope": map[string]any{"op": "STARTS_WITH", "value": scope + "/"}},
-	}
-	if err := c.Execute(ctx, quarantinedCountQuery, vars, &out); err != nil {
-		return 0, err
-	}
-	return int(out.At.Count + out.Under.Count), nil
+	within, err := c.quarantinedWithin(ctx, quarantinedScopesQuery, scope, "", quarantineMaxPages)
+	return len(within), err
 }
 
 // QuarantineRelease is the result of releasing everything under a scope.
@@ -530,16 +545,16 @@ func (c *Client) ReleaseQuarantinedUnder(ctx context.Context, rootScope, scope s
 	if !scopeWithin(scope, rootScope) {
 		return nil, fmt.Errorf("refusing to release under %q, which is not under %q", scope, rootScope)
 	}
-	before, err := c.fetchQuarantine(ctx, scope, "")
+	quarantined, err := c.quarantinedWithin(ctx, identitiesInQuarantineQuery, scope, "", quarantineMaxPages)
 	if err != nil {
 		return nil, err
 	}
-	release := &QuarantineRelease{Found: len(before.quarantined)}
-	asked := make(map[string]struct{}, len(before.quarantined))
-	for start := 0; start < len(before.quarantined); start += quarantineReleaseBatch {
-		end := min(start+quarantineReleaseBatch, len(before.quarantined))
+	release := &QuarantineRelease{Found: len(quarantined)}
+	asked := make(map[string]struct{}, len(quarantined))
+	for start := 0; start < len(quarantined); start += quarantineReleaseBatch {
+		end := min(start+quarantineReleaseBatch, len(quarantined))
 		targets := make([]QuarantineTarget, 0, end-start)
-		for _, identity := range before.quarantined[start:end] {
+		for _, identity := range quarantined[start:end] {
 			targets = append(targets, QuarantineTarget{
 				ResourceID: identity.ResourceID,
 				Account:    identity.Account,
@@ -563,11 +578,11 @@ func (c *Client) ReleaseQuarantinedUnder(ctx context.Context, rootScope, scope s
 		return release, nil
 	}
 
-	after, err := c.fetchQuarantine(ctx, scope, "")
+	after, err := c.quarantinedWithin(ctx, quarantinedScopesQuery, scope, "", quarantineMaxPages)
 	if err != nil {
 		return release, err
 	}
-	for _, identity := range after.quarantined {
+	for _, identity := range after {
 		if _, ok := asked[identity.ResourceID]; ok {
 			release.Remaining = append(release.Remaining, identity)
 		}

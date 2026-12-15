@@ -29,13 +29,16 @@ func NewQuarantinedIdentitiesDataSource() datasource.DataSource {
 }
 
 type quarantinedIdentitiesModel struct {
-	ID          types.String `tfsdk:"id"`
-	RootScope   types.String `tfsdk:"root_scope"`
-	ResourceID  types.String `tfsdk:"resource_id"`
-	Scope       types.String `tfsdk:"scope"`
-	Identities  types.Set    `tfsdk:"identities"`
-	Quarantined types.List   `tfsdk:"quarantined"`
-	Staged      types.List   `tfsdk:"staged"`
+	ID         types.String `tfsdk:"id"`
+	RootScope  types.String `tfsdk:"root_scope"`
+	ResourceID types.String `tfsdk:"resource_id"`
+	Scope      types.String `tfsdk:"scope"`
+	// A list, though the ids are unique: the framework checks a set for
+	// duplicates pair by pair, which never finishes for the hundreds of
+	// thousands an organization can hold.
+	Identities  types.List `tfsdk:"identities"`
+	Quarantined types.List `tfsdk:"quarantined"`
+	Staged      types.List `tfsdk:"staged"`
 }
 
 var quarantinedIdentityAttrTypes = map[string]attr.Type{
@@ -99,8 +102,8 @@ func (d *quarantinedIdentitiesDataSource) Schema(_ context.Context, _ datasource
 				MarkdownDescription: "Scope path the list was read at.",
 				Computed:            true,
 			},
-			"identities": schema.SetAttribute{
-				MarkdownDescription: "Just the ids of the identities in quarantine: ARNs in AWS.",
+			"identities": schema.ListAttribute{
+				MarkdownDescription: "Just the ids of the identities in quarantine, sorted: ARNs in AWS.",
 				ElementType:         types.StringType,
 				Computed:            true,
 			},
@@ -255,7 +258,7 @@ func (d *quarantinedIdentitiesDataSource) Read(ctx context.Context, req datasour
 	resp.Diagnostics.Append(diags...)
 	stagedList, diags := types.ListValue(types.ObjectType{AttrTypes: stagedQuarantineAttrTypes}, stagedValues)
 	resp.Diagnostics.Append(diags...)
-	idSet, diags := stringsToSet(ctx, ids)
+	idList, diags := types.ListValueFrom(ctx, types.StringType, ids)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -263,7 +266,7 @@ func (d *quarantinedIdentitiesDataSource) Read(ctx context.Context, req datasour
 
 	config.ID = types.StringValue(scope)
 	config.Scope = types.StringValue(scope)
-	config.Identities = idSet
+	config.Identities = idList
 	config.Quarantined = quarantinedList
 	config.Staged = stagedList
 	resp.Diagnostics.Append(resp.State.Set(ctx, &config)...)

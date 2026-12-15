@@ -3,12 +3,16 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 type gqlCall struct {
@@ -164,18 +168,36 @@ func TestQuarantineStateAsksByIDAfterAWrite(t *testing.T) {
 }
 
 func TestQuarantineListingRefusesToTruncate(t *testing.T) {
-	item := `{"resourceId":"arn:aws:iam::111111111111:role/R","scope":"aws/r-abcd/111111111111"}`
-	page := `{"data":{"IdentitiesInQuarantine":{"items":[` + strings.TrimSuffix(strings.Repeat(item+",", quarantinePageSize), ",") + `]}}}`
 	requests := 0
-	c := gqlClient(t, nil, func(gqlCall) string { requests++; return page })
+	c := gqlClient(t, nil, func(gqlCall) string { requests++; return fullQuarantinePage(requests) })
+	c.limiter.SetLimit(rate.Inf)
 
-	_, err := c.QuarantinedIdentities(context.Background(), "aws/r-abcd")
-	if err == nil || !strings.Contains(err.Error(), "partial list") {
+	_, err := c.quarantinedWithin(context.Background(), identitiesInQuarantineQuery, "aws/r-abcd", "", 4)
+	if !errors.Is(err, errQuarantineListTooLong) || !strings.Contains(err.Error(), "partial list") {
 		t.Fatalf("want a refusal to report a partial list, got %v", err)
 	}
-	if requests != quarantineMaxPages {
-		t.Errorf("made %d requests, want %d", requests, quarantineMaxPages)
+	if requests != 4 {
+		t.Errorf("made %d requests, want 4", requests)
 	}
+}
+
+func TestQuarantineListingStopsWhenItDoesNotAdvance(t *testing.T) {
+	requests := 0
+	c := gqlClient(t, nil, func(gqlCall) string { requests++; return fullQuarantinePage(1) })
+	if _, err := c.QuarantinedIdentities(context.Background(), "aws/r-abcd"); err == nil {
+		t.Fatal("a platform repeating the same page must be an error, not a list with duplicates")
+	}
+	if requests != 2 {
+		t.Errorf("made %d requests, want it to stop at the first repeat", requests)
+	}
+}
+
+func fullQuarantinePage(page int) string {
+	items := make([]string, quarantinePageSize)
+	for i := range items {
+		items[i] = fmt.Sprintf(`{"resourceId":"arn:aws:iam::111111111111:role/R%04d-%05d","scope":"aws/r-abcd/111111111111"}`, page, i)
+	}
+	return `{"data":{"IdentitiesInQuarantine":{"items":[` + strings.Join(items, ",") + `]}}}`
 }
 
 func TestQuarantineIdentitySendsOneIdentityDirectly(t *testing.T) {
@@ -437,94 +459,142 @@ func TestWaitForQuarantineChangeTimesOut(t *testing.T) {
 	}
 }
 
-func TestQuarantineStateAsksByIDWhenTheRootIsTooLargeToList(t *testing.T) {
-	item := `{"resourceId":"arn:aws:iam::111111111111:role/R","scope":"aws/r-abcd/111111111111"}`
-	full := `{"data":{"IdentitiesInQuarantine":{"items":[` + strings.TrimSuffix(strings.Repeat(item+",", quarantinePageSize), ",") + `]}}}`
+func TestQuarantineStateAsksByIDWhenTheRootIsLarge(t *testing.T) {
+	server := largeQuarantine(quarantinePageSize*quarantineSharedPages + 1)
 	listings, byID := 0, 0
 	c := gqlClient(t, nil, func(call gqlCall) string {
-		where, _ := call.Variables["where"].(map[string]any)
-		if _, narrowed := where["resourceId"]; narrowed {
+		filter, _ := call.Variables["where"].(map[string]any)["resourceId"].(map[string]any)
+		if filter["op"] == "EQ" {
 			byID++
-			if operation(call) == "IdentitiesStagedForQuarantine" {
-				return `{"data":{"IdentitiesStagedForQuarantine":{"items":[]}}}`
-			}
-			return `{"data":{"IdentitiesInQuarantine":{"items":[
-			  {"resourceId":"arn:aws:iam::111111111111:role/Alpha","scope":"aws/r-abcd/111111111111"}]}}}`
+		} else {
+			listings++
 		}
-		listings++
-		return full
+		return server.respond(call)
 	})
-	ctx := context.Background()
-
 	for range 3 {
-		state, err := c.QuarantineState(ctx, "aws/r-abcd", "arn:aws:iam::111111111111:role/Alpha")
+		state, err := c.QuarantineState(context.Background(), "aws/r-abcd", server.rows[5].ResourceID)
 		if err != nil {
-			t.Fatalf("a root too large to list should be answered by id, got %v", err)
+			t.Fatalf("a large root should be answered by id, got %v", err)
 		}
 		if state.Quarantined == nil {
 			t.Fatal("the identity is quarantined and was reported as not")
 		}
 	}
-	if listings != quarantineMaxPages {
+	if listings != quarantineSharedPages {
 		t.Errorf("listed %d pages; the root should be found too large once and not paged again", listings)
 	}
 	if byID != 6 {
-		t.Errorf("made %d by-id requests, want two for each of three identities", byID)
+		t.Errorf("made %d by-id requests, want two for each of three reads", byID)
 	}
-	if _, err := c.QuarantinedIdentities(ctx, "aws/r-abcd"); err == nil {
-		t.Error("the listing itself must still refuse to report a partial list")
+}
+
+func TestQuarantineAtTheScaleOfALargeOrganization(t *testing.T) {
+	const total = 250_000
+	server := largeQuarantine(total)
+	c := gqlClient(t, nil, server.respond)
+	c.limiter.SetLimit(rate.Inf)
+	ctx := context.Background()
+
+	count, err := c.QuarantinedCount(ctx, "aws/r-abcd")
+	if err != nil || count != total {
+		t.Fatalf("QuarantinedCount = %d, %v", count, err)
+	}
+	identities, err := c.QuarantinedIdentities(ctx, "aws/r-abcd")
+	if err != nil || len(identities) != total {
+		t.Fatalf("QuarantinedIdentities returned %d, %v", len(identities), err)
+	}
+	for i := 1; i < len(identities); i++ {
+		if identities[i-1].ResourceID >= identities[i].ResourceID {
+			t.Fatalf("identity %d is repeated or out of order: %s", i, identities[i].ResourceID)
+		}
+	}
+	if server.largest > quarantinePageSize {
+		t.Errorf("one request returned %d rows; the platform cannot carry an unbounded number", server.largest)
+	}
+}
+
+func TestQuarantineListingSkipsNothingWhenIdentitiesLeaveMeanwhile(t *testing.T) {
+	server := largeQuarantine(quarantinePageSize * 2)
+	final := server.rows[len(server.rows)-1].ResourceID
+	first := true
+	c := gqlClient(t, nil, func(call gqlCall) string {
+		answer := server.respond(call)
+		if first {
+			first = false
+			server.rows = server.rows[10:]
+		}
+		return answer
+	})
+	identities, err := c.quarantinedWithin(context.Background(), identitiesInQuarantineQuery, "aws/r-abcd", "", quarantineMaxPages)
+	if err != nil {
+		t.Fatalf("quarantinedWithin: %v", err)
+	}
+	if len(identities) != quarantinePageSize*2 || identities[len(identities)-1].ResourceID != final {
+		t.Errorf("got %d identities, want none of those after the first page skipped", len(identities))
 	}
 }
 
 func TestQuarantinedCountLeavesOutPrefixSiblings(t *testing.T) {
-	var calls []gqlCall
-	c := gqlClient(t, &calls, func(gqlCall) string {
-		return `{"data":{"at":{"count":2},"under":{"count":5}}}`
-	})
-	count, err := c.QuarantinedCount(context.Background(), "aws/r-abcd/ou-1")
-	if err != nil || count != 7 {
-		t.Fatalf("QuarantinedCount = %d, %v", count, err)
-	}
-	at := calls[0].Variables["at"].(map[string]any)["scope"].(map[string]any)
-	under := calls[0].Variables["under"].(map[string]any)["scope"].(map[string]any)
-	if at["op"] != "EQ" || at["value"] != "aws/r-abcd/ou-1" {
-		t.Errorf("unexpected filter for the scope itself: %v", at)
-	}
-	if under["op"] != "STARTS_WITH" || under["value"] != "aws/r-abcd/ou-1/" {
-		t.Errorf("the filter beneath the scope must end in the separator, got %v", under)
+	c := gqlClient(t, nil, quarantineResponder)
+	if count, err := c.QuarantinedCount(context.Background(), "aws/r-abcd"); err != nil || count != 2 {
+		t.Fatalf("QuarantinedCount = %d, %v; want the sibling root's identity left out", count, err)
 	}
 }
 
-// releaseServer plays a platform holding quarantined rows, which a REMOVE
-// takes out unless they are named in stuck.
+// releaseServer plays a platform holding quarantined rows in id order, which a
+// REMOVE takes out unless they are named in stuck.
 type releaseServer struct {
-	rows    []map[string]any
+	rows    []QuarantinedIdentity
 	stuck   map[string]bool
 	removes [][]any
+	// largest is the most rows any one request has returned.
+	largest int
+}
+
+func largeQuarantine(total int) *releaseServer {
+	server := &releaseServer{}
+	for i := range total {
+		server.rows = append(server.rows, QuarantinedIdentity{
+			ResourceID: fmt.Sprintf("arn:aws:iam::111111111111:role/R%07d", i), Scope: "aws/r-abcd/111111111111"})
+	}
+	return server
 }
 
 func (rs *releaseServer) respond(call gqlCall) string {
 	switch operation(call) {
 	case "IdentitiesInQuarantine":
-		offset := int(call.Variables["offset"].(float64))
-		limit := int(call.Variables["limit"].(float64))
-		page := rs.rows[min(offset, len(rs.rows)):min(offset+limit, len(rs.rows))]
+		limit := len(rs.rows)
+		if given, ok := call.Variables["limit"].(float64); ok {
+			limit = int(given)
+		}
+		filter, _ := call.Variables["where"].(map[string]any)["resourceId"].(map[string]any)
+		value, _ := filter["value"].(string)
+		start := sort.Search(len(rs.rows), func(i int) bool {
+			if filter["op"] == "GT" {
+				return rs.rows[i].ResourceID > value
+			}
+			return rs.rows[i].ResourceID >= value
+		})
+		page := rs.rows[start:min(start+limit, len(rs.rows))]
+		if filter["op"] == "EQ" {
+			page = page[:min(1, len(page))]
+		}
+		rs.largest = max(rs.largest, len(page))
 		raw, _ := json.Marshal(page)
 		return `{"data":{"IdentitiesInQuarantine":{"items":` + string(raw) + `}}}`
 	case "IdentitiesStagedForQuarantine":
 		return `{"data":{"IdentitiesStagedForQuarantine":{"items":[]}}}`
 	case "ChangeQuarantineStatus":
-		input := call.Variables["input"].(map[string]any)
-		identities := input["identities"].([]any)
+		identities := call.Variables["input"].(map[string]any)["identities"].([]any)
 		rs.removes = append(rs.removes, identities)
 		gone := map[string]bool{}
 		for _, identity := range identities {
 			id := identity.(map[string]any)["resourceId"].(string)
 			gone[id] = !rs.stuck[id]
 		}
-		var kept []map[string]any
+		var kept []QuarantinedIdentity
 		for _, row := range rs.rows {
-			if !gone[row["resourceId"].(string)] {
+			if !gone[row.ResourceID] {
 				kept = append(kept, row)
 			}
 		}
@@ -536,10 +606,10 @@ func (rs *releaseServer) respond(call gqlCall) string {
 }
 
 func TestReleaseQuarantinedUnderNamesOnlyWhatIsUnderTheScope(t *testing.T) {
-	server := &releaseServer{rows: []map[string]any{
-		{"resourceId": "arn:aws:iam::111111111111:role/A", "name": "A", "account": "111111111111", "scope": "aws/r-abcd/ou-1"},
-		{"resourceId": "arn:aws:iam::222222222222:role/B", "name": "B", "account": "222222222222", "scope": "aws/r-abcd/ou-1/222222222222"},
-		{"resourceId": "arn:aws:iam::333333333333:role/Sibling", "name": "S", "account": "333333333333", "scope": "aws/r-abcd/ou-12/333333333333"},
+	server := &releaseServer{rows: []QuarantinedIdentity{
+		{ResourceID: "arn:aws:iam::111111111111:role/A", Name: "A", Account: "111111111111", Scope: "aws/r-abcd/ou-1"},
+		{ResourceID: "arn:aws:iam::222222222222:role/B", Name: "B", Account: "222222222222", Scope: "aws/r-abcd/ou-1/222222222222"},
+		{ResourceID: "arn:aws:iam::333333333333:role/Sibling", Name: "S", Account: "333333333333", Scope: "aws/r-abcd/ou-12/333333333333"},
 	}}
 	c := gqlClient(t, nil, server.respond)
 
@@ -558,16 +628,16 @@ func TestReleaseQuarantinedUnderNamesOnlyWhatIsUnderTheScope(t *testing.T) {
 			t.Errorf("released an identity outside the scope: %v", identity)
 		}
 	}
-	if len(server.rows) != 1 || server.rows[0]["name"] != "S" {
+	if len(server.rows) != 1 || server.rows[0].Name != "S" {
 		t.Errorf("the sibling whose id begins with the scope's must be left alone, rows: %v", server.rows)
 	}
 }
 
 func TestReleaseQuarantinedUnderReportsWhatIsStillQuarantined(t *testing.T) {
 	server := &releaseServer{
-		rows: []map[string]any{
-			{"resourceId": "arn:aws:iam::111111111111:role/A", "scope": "aws/r-abcd/111111111111"},
-			{"resourceId": "arn:aws:iam::111111111111:role/Stuck", "scope": "aws/r-abcd/111111111111"},
+		rows: []QuarantinedIdentity{
+			{ResourceID: "arn:aws:iam::111111111111:role/A", Scope: "aws/r-abcd/111111111111"},
+			{ResourceID: "arn:aws:iam::111111111111:role/Stuck", Scope: "aws/r-abcd/111111111111"},
 		},
 		stuck: map[string]bool{"arn:aws:iam::111111111111:role/Stuck": true},
 	}
@@ -595,11 +665,7 @@ func TestReleaseQuarantinedUnderSendsNothingWhenNothingIsQuarantined(t *testing.
 }
 
 func TestReleaseQuarantinedUnderReleasesInBatches(t *testing.T) {
-	server := &releaseServer{}
-	for i := range quarantineReleaseBatch + 3 {
-		server.rows = append(server.rows, map[string]any{
-			"resourceId": fmt.Sprintf("arn:aws:iam::111111111111:role/R%04d", i), "scope": "aws/r-abcd/111111111111"})
-	}
+	server := largeQuarantine(quarantineReleaseBatch + 3)
 	c := gqlClient(t, nil, server.respond)
 	release, err := c.ReleaseQuarantinedUnder(context.Background(), "aws/r-abcd", "aws/r-abcd/111111111111", time.Second)
 	if err != nil {

@@ -60,7 +60,7 @@ output "waiting_to_deploy_in_prod" {
 ### Read-Only
 
 - `id` (String) Same as `scope`.
-- `identities` (Set of String) Just the ids of the identities in quarantine: ARNs in AWS.
+- `identities` (List of String) Just the ids of the identities in quarantine, sorted: ARNs in AWS.
 - `quarantined` (Attributes List) Every identity in quarantine at the scope, sorted by id. (see [below for nested schema](#nestedatt--quarantined))
 - `scope` (String) Scope path the list was read at.
 - `staged` (Attributes List) Every quarantine or release someone staged at the scope in the console and has not applied, or that a transaction is applying now. The provider's own quarantine resources stage nothing. (see [below for nested schema](#nestedatt--staged))

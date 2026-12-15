@@ -1766,8 +1766,15 @@ resource at a scope whose identities other resources hold.
 The destroy lists what is quarantined under the scope, releases exactly those
 identities by id, and reads the scope back. It fails, keeping the resource in
 state, if any of them is still quarantined. An identity quarantined while the
-destroy runs is not released. A scope holding more than 20,000 quarantined
-identities is too many to list, and the destroy is refused.
+destroy runs is not released.
+
+Large organizations should expect both directions to take hours. The platform
+applies roughly ten identities a second, so 250,000 take five hours or more
+to quarantine and longer to release. The release goes out 500 identities at a
+time; if it is interrupted, what was already released stays released, and
+running the destroy again carries on with the rest. Every other change under
+the root scope waits while one of these transactions runs, so prefer one
+resource per account or organizational unit to one at the root.
 
 ### `sonrai_cpf_config`
 
@@ -2073,9 +2080,13 @@ releases staged there. AWS and GCP.
 | `root_scope` | string | required | Cloud organization root scope. |
 | `resource_id` | string | optional | Account or organizational unit to narrow the list to. Omit for the whole root scope. |
 | `scope` | string | computed | Scope path the list was read at. |
-| `identities` | set(string) | computed | Just the ids of the quarantined identities: ARNs in AWS. |
+| `identities` | list(string) | computed | Just the ids of the quarantined identities, sorted: ARNs in AWS. |
 | `quarantined` | list(object) | computed | `identity`, `name`, `resource_id`, `scope`, `quarantined_on`, `quarantined_by`, `quarantined_by_name`, `release_pending`. |
 | `staged` | list(object) | computed | `identity`, `name`, `resource_id`, `scope`, `action`, `staged_by`, `deploying`. |
+
+Everything listed is stored in the Terraform state: 250,000 identities make a
+state file of about 150 MB. In a large organization, set `resource_id` to an
+account or organizational unit.
 
 ```hcl
 data "sonrai_quarantined_identities" "org" {
