@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
@@ -222,6 +223,55 @@ func TestBlockedOnlyByMode(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := blockedOnlyByMode(tc.want, &tc.access); got != tc.expect {
 				t.Errorf("got %v, want %v", got, tc.expect)
+			}
+		})
+	}
+}
+
+func TestBlockedOnlyByModeWarning(t *testing.T) {
+	const scope = "aws/r-abcd/123456789012"
+	cases := map[string]struct {
+		access   client.ThirdPartyAccess
+		contains string
+		excludes string
+	}{
+		"deployed mode": {
+			access:   client.ThirdPartyAccess{Name: "Unseen Vendor", Status: client.ThirdPartyBlocked, FromMode: true},
+			contains: "already blocks it",
+			excludes: "once it is submitted and deployed",
+		},
+		"staged mode": {
+			access:   client.ThirdPartyAccess{Name: "Unseen Vendor", Status: client.ThirdPartyBlocked, FromMode: true, Pending: true},
+			contains: "will block it once it is submitted and deployed",
+			excludes: "already blocks it",
+		},
+		"recorded block": {
+			access: client.ThirdPartyAccess{Name: "Unseen Vendor", Status: client.ThirdPartyBlocked},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			diags := blockedOnlyByModeWarning(scope, "tp-unseen", thirdPartyAccessBlocked, &tc.access)
+			if diags.HasError() {
+				t.Fatalf("must warn, not fail: %s", diags)
+			}
+			if tc.contains == "" {
+				if len(diags) != 0 {
+					t.Errorf("unexpected diagnostics: %s", diags)
+				}
+				return
+			}
+			if diags.WarningsCount() != 1 {
+				t.Fatalf("got %d warnings, want 1", diags.WarningsCount())
+			}
+			detail := diags[0].Detail()
+			for _, want := range []string{tc.contains, "Unseen Vendor", "tp-unseen", scope} {
+				if !strings.Contains(detail, want) {
+					t.Errorf("detail %q does not mention %q", detail, want)
+				}
+			}
+			if strings.Contains(detail, tc.excludes) {
+				t.Errorf("detail %q must not say %q", detail, tc.excludes)
 			}
 		})
 	}

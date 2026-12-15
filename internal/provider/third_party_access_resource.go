@@ -401,16 +401,7 @@ func (r *thirdPartyAccessResource) apply(ctx context.Context, m *thirdPartyAcces
 	m.Pending = types.BoolValue(before.Pending)
 
 	if thirdPartyAccessFor(before.Status) == want {
-		if blockedOnlyByMode(want, before) {
-			diags.AddAttributeWarning(
-				path.Root("access"),
-				"Third party is already blocked by the account's mode",
-				fmt.Sprintf("%s (%s) has not been seen in %s, where the %s mode already blocks it. No "+
-					"separate block was recorded, so the console does not list it at that account. It "+
-					"stays blocked only while the account is in that mode.",
-					before.Name, thirdPartyID, scope, client.ThirdPartyModeBlocked),
-			)
-		}
+		diags.Append(blockedOnlyByModeWarning(scope, thirdPartyID, want, before)...)
 		return true, diags
 	}
 
@@ -429,6 +420,9 @@ func (r *thirdPartyAccessResource) apply(ctx context.Context, m *thirdPartyAcces
 		return false, diags
 	}
 	m.Pending = types.BoolValue(after.Pending)
+	// Blocking a third party whose grant was never deployed only withdraws
+	// the grant, which leaves the mode as the one thing blocking it.
+	diags.Append(blockedOnlyByModeWarning(scope, thirdPartyID, want, after)...)
 	return true, diags
 }
 
@@ -464,6 +458,30 @@ func (r *thirdPartyAccessResource) stage(ctx context.Context, scope, thirdPartyI
 // no record of: it stores nothing for a block the account's mode already gives.
 func blockedOnlyByMode(want string, access *client.ThirdPartyAccess) bool {
 	return want == thirdPartyAccessBlocked && access.FromMode && access.Status == client.ThirdPartyBlocked
+}
+
+// blockedOnlyByModeWarning returns a warning when blockedOnlyByMode holds, and
+// nothing otherwise. A staged mode blocks nothing until it is deployed, so the
+// warning must not claim the third party is blocked yet.
+func blockedOnlyByModeWarning(scope, thirdPartyID, want string, access *client.ThirdPartyAccess) (diags diag.Diagnostics) {
+	if !blockedOnlyByMode(want, access) {
+		return diags
+	}
+	summary := "Third party is blocked only by the account's mode"
+	effect := fmt.Sprintf("where the %s mode already blocks it", client.ThirdPartyModeBlocked)
+	if access.Pending {
+		summary = "Third party will be blocked only by the account's mode"
+		effect = fmt.Sprintf("where the staged %s mode will block it once it is submitted and deployed. "+
+			"Until then it is not blocked", client.ThirdPartyModeBlocked)
+	}
+	diags.AddAttributeWarning(
+		path.Root("access"),
+		summary,
+		fmt.Sprintf("%s (%s) has not been seen in %s, %s. No separate block was recorded, so the "+
+			"console does not list it at that account, and it is blocked only while the account is in "+
+			"that mode.", access.Name, thirdPartyID, scope, effect),
+	)
+	return diags
 }
 
 // thirdPartyAccessFor maps a reported status onto the configuration spelling.
