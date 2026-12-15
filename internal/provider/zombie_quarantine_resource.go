@@ -61,23 +61,23 @@ func (r *zombieQuarantineResource) Schema(_ context.Context, _ resource.SchemaRe
 		MarkdownDescription: "Quarantines every unused user and role under an account, " +
 			"organizational unit or root in one step. It is what the console's *Quarantine all* " +
 			"does.\n\n" +
-			"**This is a sweep, not a standing rule.** It quarantines what is unused when it runs. " +
-			"An identity that goes unused later is not covered until the sweep runs again, which " +
+			"**It runs once and is not a standing rule.** It quarantines what is unused when it runs. " +
+			"An identity that goes unused later is not covered until it runs again, which " +
 			"changing `triggers` or `days_since_last_used` makes it do. To have the platform keep " +
 			"quarantining unused identities by itself, set `auto_quarantine_enabled` at the scope " +
 			"with `sonrai_cpf_config`.\n\n" +
-			"The sweep does not track which identities it quarantined. Use " +
+			"The resource does not track which identities it quarantined. Use " +
 			"`sonrai_quarantined_identities` to list them, and `sonrai_quarantined_identity` to " +
 			"hold a particular identity in quarantine.\n\n" +
-			"Destroying the resource forgets the sweep and leaves every identity in quarantine, " +
+			"Destroying the resource leaves every identity in quarantine, " +
 			"unless `release_on_destroy` is set.\n\n" +
-			"**The sweep is applied directly, not staged.** It needs no `sonrai_control_submission`: " +
+			"**It is applied directly, not staged.** It needs no `sonrai_control_submission`: " +
 			"the platform applies it in a transaction of its own, behind any already running for " +
 			"the root scope, and the apply waits for it.\n\n" +
 			"AWS enforces quarantine through the controls already deployed, so at least one " +
 			"protected or disabled service must be deployed in the organization first. Until then " +
 			"the platform refuses.\n\n" +
-			"Applying a sweep discards any other quarantine change the same Sonrai identity has " +
+			"Applying it discards any other quarantine change the same Sonrai identity has " +
 			"staged in the console and not yet deployed. AWS and GCP only.",
 		Attributes: map[string]schema.Attribute{
 			"id": schema.StringAttribute{
@@ -99,7 +99,7 @@ func (r *zombieQuarantineResource) Schema(_ context.Context, _ resource.SchemaRe
 				},
 			},
 			"resource_id": schema.StringAttribute{
-				MarkdownDescription: "Cloud-native id of what to sweep: an account such as " +
+				MarkdownDescription: "Cloud-native id of where to quarantine: an account such as " +
 					"`123456789012`, an organizational unit such as `ou-ab12-cdef3456`, or the root " +
 					"itself, such as `r-abcd`. Give ids bare.",
 				Required: true,
@@ -115,8 +115,8 @@ func (r *zombieQuarantineResource) Schema(_ context.Context, _ resource.SchemaRe
 			"days_since_last_used": schema.Int64Attribute{
 				MarkdownDescription: "How many days an identity must have gone unused to be " +
 					"quarantined. Defaults to the organization's Zombie Threshold " +
-					"(`zombie_threshold_days`) as it stands each time the sweep runs, which is what " +
-					"the console uses. Changing it runs the sweep again.",
+					"(`zombie_threshold_days`) as it stands each time it runs, which is what " +
+					"the console uses. Changing it quarantines the unused identities again.",
 				Optional: true,
 				Computed: true,
 				Validators: []validator.Int64{
@@ -124,8 +124,8 @@ func (r *zombieQuarantineResource) Schema(_ context.Context, _ resource.SchemaRe
 				},
 			},
 			"triggers": schema.MapAttribute{
-				MarkdownDescription: "Arbitrary values that run the sweep again when any of them " +
-					"changes.",
+				MarkdownDescription: "Arbitrary values that quarantine the unused identities again when any of " +
+					"them changes.",
 				ElementType: types.StringType,
 				Optional:    true,
 			},
@@ -147,8 +147,8 @@ func (r *zombieQuarantineResource) Schema(_ context.Context, _ resource.SchemaRe
 			},
 			"quarantined_count": schema.Int64Attribute{
 				MarkdownDescription: "How many more identities were in quarantine under the scope " +
-					"after the last sweep than before it, read back once the platform had applied " +
-					"the sweep. Zero when nothing under the scope was unused, or everything unused " +
+					"after the last run than before it, read back once the platform had applied " +
+					"it. Zero when nothing under the scope was unused, or everything unused " +
 					"was already quarantined.",
 				Computed: true,
 			},
@@ -179,7 +179,7 @@ func (r *zombieQuarantineResource) Create(ctx context.Context, req resource.Crea
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	resp.Diagnostics.Append(r.sweep(ctx, &plan, config.DaysSinceLastUsed)...)
+	resp.Diagnostics.Append(r.quarantineAll(ctx, &plan, config.DaysSinceLastUsed)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -192,7 +192,7 @@ func (r *zombieQuarantineResource) Read(ctx context.Context, req resource.ReadRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Only the scope is refreshed. What the sweep quarantined is not tracked,
+	// Only the scope is refreshed. What a run quarantined is not tracked,
 	// so there is nothing else whose drift could be read.
 	if _, err := r.resolve(ctx, &state); err != nil {
 		if isNotFound(err) {
@@ -214,7 +214,7 @@ func (r *zombieQuarantineResource) Update(ctx context.Context, req resource.Upda
 		return
 	}
 
-	if !zombieSweepNeeded(state, plan, config.DaysSinceLastUsed) {
+	if !zombieRunNeeded(state, plan, config.DaysSinceLastUsed) {
 		// Only release_on_destroy changed, which describes nothing on the
 		// platform.
 		plan.ID = state.ID
@@ -225,14 +225,14 @@ func (r *zombieQuarantineResource) Update(ctx context.Context, req resource.Upda
 		return
 	}
 
-	resp.Diagnostics.Append(r.sweep(ctx, &plan, config.DaysSinceLastUsed)...)
+	resp.Diagnostics.Append(r.quarantineAll(ctx, &plan, config.DaysSinceLastUsed)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// ModifyPlan keeps what the last sweep recorded when an update will not run
+// ModifyPlan keeps what the last run recorded when an update will not run
 // another, so a plan that only flips release_on_destroy shows only that.
 func (r *zombieQuarantineResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
@@ -247,7 +247,7 @@ func (r *zombieQuarantineResource) ModifyPlan(ctx context.Context, req resource.
 	}
 	if !plan.RootScope.Equal(state.RootScope) || !plan.ResourceID.Equal(state.ResourceID) ||
 		state.DaysSinceLastUsed.IsNull() ||
-		config.DaysSinceLastUsed.IsUnknown() || zombieSweepNeeded(state, plan, config.DaysSinceLastUsed) {
+		config.DaysSinceLastUsed.IsUnknown() || zombieRunNeeded(state, plan, config.DaysSinceLastUsed) {
 		return
 	}
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("days_since_last_used"), state.DaysSinceLastUsed)...)
@@ -255,9 +255,9 @@ func (r *zombieQuarantineResource) ModifyPlan(ctx context.Context, req resource.
 	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("scope"), state.Scope)...)
 }
 
-// zombieSweepNeeded reports whether an update changes what the sweep does, as
+// zombieRunNeeded reports whether an update changes what gets quarantined, as
 // opposed to only what destroy does.
-func zombieSweepNeeded(state, plan zombieQuarantineModel, configuredDays types.Int64) bool {
+func zombieRunNeeded(state, plan zombieQuarantineModel, configuredDays types.Int64) bool {
 	if !plan.Triggers.Equal(state.Triggers) {
 		return true
 	}
@@ -271,7 +271,7 @@ func (r *zombieQuarantineResource) Delete(ctx context.Context, req resource.Dele
 		return
 	}
 	if !state.ReleaseOnDestroy.ValueBool() {
-		tflog.Info(ctx, "forgetting a quarantine sweep; nothing is released")
+		tflog.Info(ctx, "removing the resource from state; nothing is released")
 		return
 	}
 
@@ -315,9 +315,9 @@ func zombieReleaseDiagnostics(scope string, release *client.QuarantineRelease, e
 	return diags
 }
 
-// sweep quarantines everything unused under the scope and records the result
+// quarantineAll quarantines everything unused under the scope and records the result
 // on m.
-func (r *zombieQuarantineResource) sweep(ctx context.Context, m *zombieQuarantineModel, configuredDays types.Int64) diag.Diagnostics {
+func (r *zombieQuarantineResource) quarantineAll(ctx context.Context, m *zombieQuarantineModel, configuredDays types.Int64) diag.Diagnostics {
 	var diags diag.Diagnostics
 
 	scope, err := r.resolve(ctx, m)
@@ -366,8 +366,8 @@ func (r *zombieQuarantineResource) sweep(ctx context.Context, m *zombieQuarantin
 		return diags
 	}
 
-	added := zombieSweepAdded(before, after)
-	if shortfall := sweepShortfall(scope, change.Count, added, outcome); shortfall != nil {
+	added := zombiesAdded(before, after)
+	if shortfall := quarantineAllShortfall(scope, change.Count, added, outcome); shortfall != nil {
 		diags.Append(shortfall)
 	}
 	m.DaysSinceLastUsed = types.Int64Value(days)
@@ -375,24 +375,24 @@ func (r *zombieQuarantineResource) sweep(ctx context.Context, m *zombieQuarantin
 	return diags
 }
 
-// zombieSweepAdded is how many more identities are in quarantine under the
-// scope after a sweep than before it. The platform's own count is how many it
+// zombiesAdded is how many more identities are in quarantine under the
+// scope after a run than before it. The platform's own count is how many it
 // took on, not how many it applied, so it is not what is recorded.
-func zombieSweepAdded(before, after int) int {
+func zombiesAdded(before, after int) int {
 	return max(after-before, 0)
 }
 
-// sweepShortfall warns when fewer identities ended up in quarantine than the
-// platform took on. It is a warning: the sweep ran, and what it left out may
+// quarantineAllShortfall warns when fewer identities ended up in quarantine than the
+// platform took on. It is a warning: the run happened, and what it left out may
 // be an identity released again in the meantime.
-func sweepShortfall(scope string, submitted, added int, outcome string) diag.Diagnostic {
+func quarantineAllShortfall(scope string, submitted, added int, outcome string) diag.Diagnostic {
 	if added >= submitted {
 		return nil
 	}
 	return diag.NewWarningDiagnostic(
-		"Fewer identities were quarantined than the sweep took on",
+		"Fewer identities were quarantined than the platform took on",
 		fmt.Sprintf("The platform took on %d unused identities under %s, and %d more are in quarantine "+
-			"than before the sweep. quarantined_count records the %d. The platform reports success for "+
+			"than before it ran. quarantined_count records the %d. The platform reports success for "+
 			"an identity it then cannot quarantine.%s",
 			submitted, scope, added, added, quarantineOutcome(outcome)),
 	)

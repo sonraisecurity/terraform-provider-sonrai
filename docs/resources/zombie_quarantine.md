@@ -4,29 +4,29 @@ page_title: "sonrai_zombie_quarantine Resource - sonrai"
 subcategory: ""
 description: |-
   Quarantines every unused user and role under an account, organizational unit or root in one step. It is what the console's Quarantine all does.
-  This is a sweep, not a standing rule. It quarantines what is unused when it runs. An identity that goes unused later is not covered until the sweep runs again, which changing triggers or days_since_last_used makes it do. To have the platform keep quarantining unused identities by itself, set auto_quarantine_enabled at the scope with sonrai_cpf_config.
-  The sweep does not track which identities it quarantined. Use sonrai_quarantined_identities to list them, and sonrai_quarantined_identity to hold a particular identity in quarantine.
-  Destroying the resource forgets the sweep and leaves every identity in quarantine, unless release_on_destroy is set.
-  The sweep is applied directly, not staged. It needs no sonrai_control_submission: the platform applies it in a transaction of its own, behind any already running for the root scope, and the apply waits for it.
+  It runs once and is not a standing rule. It quarantines what is unused when it runs. An identity that goes unused later is not covered until it runs again, which changing triggers or days_since_last_used makes it do. To have the platform keep quarantining unused identities by itself, set auto_quarantine_enabled at the scope with sonrai_cpf_config.
+  The resource does not track which identities it quarantined. Use sonrai_quarantined_identities to list them, and sonrai_quarantined_identity to hold a particular identity in quarantine.
+  Destroying the resource leaves every identity in quarantine, unless release_on_destroy is set.
+  It is applied directly, not staged. It needs no sonrai_control_submission: the platform applies it in a transaction of its own, behind any already running for the root scope, and the apply waits for it.
   AWS enforces quarantine through the controls already deployed, so at least one protected or disabled service must be deployed in the organization first. Until then the platform refuses.
-  Applying a sweep discards any other quarantine change the same Sonrai identity has staged in the console and not yet deployed. AWS and GCP only.
+  Applying it discards any other quarantine change the same Sonrai identity has staged in the console and not yet deployed. AWS and GCP only.
 ---
 
 # sonrai_zombie_quarantine (Resource)
 
 Quarantines every unused user and role under an account, organizational unit or root in one step. It is what the console's *Quarantine all* does.
 
-**This is a sweep, not a standing rule.** It quarantines what is unused when it runs. An identity that goes unused later is not covered until the sweep runs again, which changing `triggers` or `days_since_last_used` makes it do. To have the platform keep quarantining unused identities by itself, set `auto_quarantine_enabled` at the scope with `sonrai_cpf_config`.
+**It runs once and is not a standing rule.** It quarantines what is unused when it runs. An identity that goes unused later is not covered until it runs again, which changing `triggers` or `days_since_last_used` makes it do. To have the platform keep quarantining unused identities by itself, set `auto_quarantine_enabled` at the scope with `sonrai_cpf_config`.
 
-The sweep does not track which identities it quarantined. Use `sonrai_quarantined_identities` to list them, and `sonrai_quarantined_identity` to hold a particular identity in quarantine.
+The resource does not track which identities it quarantined. Use `sonrai_quarantined_identities` to list them, and `sonrai_quarantined_identity` to hold a particular identity in quarantine.
 
-Destroying the resource forgets the sweep and leaves every identity in quarantine, unless `release_on_destroy` is set.
+Destroying the resource leaves every identity in quarantine, unless `release_on_destroy` is set.
 
-**The sweep is applied directly, not staged.** It needs no `sonrai_control_submission`: the platform applies it in a transaction of its own, behind any already running for the root scope, and the apply waits for it.
+**It is applied directly, not staged.** It needs no `sonrai_control_submission`: the platform applies it in a transaction of its own, behind any already running for the root scope, and the apply waits for it.
 
 AWS enforces quarantine through the controls already deployed, so at least one protected or disabled service must be deployed in the organization first. Until then the platform refuses.
 
-Applying a sweep discards any other quarantine change the same Sonrai identity has staged in the console and not yet deployed. AWS and GCP only.
+Applying it discards any other quarantine change the same Sonrai identity has staged in the console and not yet deployed. AWS and GCP only.
 
 ## Example Usage
 
@@ -34,15 +34,15 @@ Applying a sweep discards any other quarantine change the same Sonrai identity h
 # Quarantine every user and role under an organizational unit that has gone
 # unused for the organization's Zombie Threshold.
 #
-# The sweep is applied directly: no sonrai_control_submission is involved.
+# It is applied directly: no sonrai_control_submission is involved.
 resource "sonrai_zombie_quarantine" "sandbox" {
   root_scope  = "aws/r-abcd"
   resource_id = "ou-ab12-cdef3456"
 }
 
 # A stricter threshold for one account, swept again whenever the value of
-# var.sweep_run changes.
-variable "sweep_run" {
+# var.quarantine_run changes.
+variable "quarantine_run" {
   type    = string
   default = "2027-01"
 }
@@ -53,11 +53,11 @@ resource "sonrai_zombie_quarantine" "prod" {
   days_since_last_used = 30
 
   triggers = {
-    run = var.sweep_run
+    run = var.quarantine_run
   }
 }
 
-output "quarantined_by_the_last_sweep" {
+output "quarantined_by_the_last_run" {
   value = sonrai_zombie_quarantine.prod.quarantined_count
 }
 ```
@@ -67,17 +67,17 @@ output "quarantined_by_the_last_sweep" {
 
 ### Required
 
-- `resource_id` (String) Cloud-native id of what to sweep: an account such as `123456789012`, an organizational unit such as `ou-ab12-cdef3456`, or the root itself, such as `r-abcd`. Give ids bare.
+- `resource_id` (String) Cloud-native id of where to quarantine: an account such as `123456789012`, an organizational unit such as `ou-ab12-cdef3456`, or the root itself, such as `r-abcd`. Give ids bare.
 - `root_scope` (String) Cloud organization root scope, for example `aws/r-abcd`.
 
 ### Optional
 
-- `days_since_last_used` (Number) How many days an identity must have gone unused to be quarantined. Defaults to the organization's Zombie Threshold (`zombie_threshold_days`) as it stands each time the sweep runs, which is what the console uses. Changing it runs the sweep again.
+- `days_since_last_used` (Number) How many days an identity must have gone unused to be quarantined. Defaults to the organization's Zombie Threshold (`zombie_threshold_days`) as it stands each time it runs, which is what the console uses. Changing it quarantines the unused identities again.
 - `release_on_destroy` (Boolean) Whether destroying the resource releases what is quarantined under the scope. Defaults to false. **When true, destroy releases every quarantined identity under the scope**, including ones this resource never quarantined: those quarantined from the console, by auto-quarantine, or by a `sonrai_quarantined_identity`, which quarantines its identity again on the next apply. The destroy lists what is quarantined under the scope, releases exactly those identities, and fails if any is still quarantined afterwards.
-- `triggers` (Map of String) Arbitrary values that run the sweep again when any of them changes.
+- `triggers` (Map of String) Arbitrary values that quarantine the unused identities again when any of them changes.
 
 ### Read-Only
 
 - `id` (String) Identifier of the form `root_scope@resource_id`.
-- `quarantined_count` (Number) How many more identities were in quarantine under the scope after the last sweep than before it, read back once the platform had applied the sweep. Zero when nothing under the scope was unused, or everything unused was already quarantined.
+- `quarantined_count` (Number) How many more identities were in quarantine under the scope after the last run than before it, read back once the platform had applied it. Zero when nothing under the scope was unused, or everything unused was already quarantined.
 - `scope` (String) Canonical scope path `resource_id` resolved to, recomputed on every read.

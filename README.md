@@ -50,7 +50,7 @@ an organization's controls lives nowhere you can review or diff.
 | `sonrai_third_party_mode` | Whether third parties nobody has decided on are granted or blocked at a scope (AWS) |
 | `sonrai_third_party_access` | One third party granted or blocked in one account (AWS) |
 | `sonrai_quarantined_identity` | One identity held in quarantine: an IAM user or role, or a GCP service account |
-| `sonrai_zombie_quarantine` | A sweep that quarantines every unused identity under a scope |
+| `sonrai_zombie_quarantine` | Quarantines every unused identity under a scope, as the console's *Quarantine all* does |
 | `sonrai_cpf_config` | One firewall setting, organization-wide or at a scope |
 
 ### Data sources

@@ -4,7 +4,7 @@ page_title: "sonrai_quarantined_identities Data Source - sonrai"
 subcategory: ""
 description: |-
   Lists the identities in quarantine under a root scope, and the quarantines and releases that are staged and not yet deployed.
-  The list covers the whole root scope unless resource_id narrows it to one account or organizational unit. It includes every quarantined identity, however it got there: from the console, by auto-quarantine, by a sonrai_zombie_quarantine sweep or by a sonrai_quarantined_identity.
+  The list covers the whole root scope unless resource_id narrows it to one account or organizational unit. It includes every quarantined identity, however it got there: from the console, by auto-quarantine, by a sonrai_zombie_quarantine or by a sonrai_quarantined_identity.
   AWS and GCP only.
 ---
 
@@ -12,7 +12,7 @@ description: |-
 
 Lists the identities in quarantine under a root scope, and the quarantines and releases that are staged and not yet deployed.
 
-The list covers the whole root scope unless `resource_id` narrows it to one account or organizational unit. It includes every quarantined identity, however it got there: from the console, by auto-quarantine, by a `sonrai_zombie_quarantine` sweep or by a `sonrai_quarantined_identity`.
+The list covers the whole root scope unless `resource_id` narrows it to one account or organizational unit. It includes every quarantined identity, however it got there: from the console, by auto-quarantine, by a `sonrai_zombie_quarantine` or by a `sonrai_quarantined_identity`.
 
 AWS and GCP only.
 

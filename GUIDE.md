@@ -1721,11 +1721,11 @@ root in one step. It is the console's *Quarantine all*. AWS and GCP.
 |---|---|---|---|
 | `root_scope` | string | required | Cloud organization root scope. Forces replacement. |
 | `resource_id` | string | required | Account id, organizational unit id, or the root's own id. Forces replacement. |
-| `days_since_last_used` | number | optional | Days unused before an identity is quarantined. Defaults to the organization's `zombie_threshold_days` each time the sweep runs. Changing it runs the sweep again. |
-| `triggers` | map(string) | optional | Arbitrary values; a change to any runs the sweep again. |
+| `days_since_last_used` | number | optional | Days unused before an identity is quarantined. Defaults to the organization's `zombie_threshold_days` each time it runs. Changing it runs it again. |
+| `triggers` | map(string) | optional | Arbitrary values; a change to any quarantines the unused identities again. |
 | `release_on_destroy` | bool | optional | Whether destroy releases everything quarantined under the scope. Defaults to false. |
 | `scope` | string | computed | Canonical scope path `resource_id` resolved to. |
-| `quarantined_count` | number | computed | How many more identities were in quarantine under the scope after the last sweep than before it. |
+| `quarantined_count` | number | computed | How many more identities were in quarantine under the scope after the last run than before it. |
 
 ```hcl
 resource "sonrai_zombie_quarantine" "sandbox" {
@@ -1733,35 +1733,35 @@ resource "sonrai_zombie_quarantine" "sandbox" {
   resource_id = "ou-ab12-cdef3456"
 
   triggers = {
-    run = var.sweep_run
+    run = var.quarantine_run
   }
 }
 ```
 
-This is a sweep, not a standing rule. It quarantines what is unused when it
-runs, and an identity that goes unused later is not covered until it runs
-again. To have the platform keep quarantining by itself, set
+This is the console's *Quarantine all*, run once. It is not a standing rule.
+It quarantines what is unused when it runs, and an identity that goes unused
+later is not covered until it runs again. To have the platform keep quarantining by itself, set
 `auto_quarantine_enabled` at the scope with `sonrai_cpf_config`; a scope with
 that on has no need of this resource.
 
-Like `sonrai_quarantined_identity`, the sweep is applied directly and needs no
+Like `sonrai_quarantined_identity`, it is applied directly and needs no
 submission, and in AWS it needs at least one control deployed first.
 
-The sweep keeps no list of what it quarantined, so there is nothing in state
+The resource keeps no list of what it quarantined, so there is nothing in state
 to drift. `sonrai_quarantined_identities` lists what is quarantined under the
 scope, and `quarantined_count` says how many the last run added. The provider
-counts what is in quarantine under the scope before the sweep and again once
+counts what is in quarantine under the scope before the run and again once
 the platform has applied it, and records the difference; it does not record
 the number the platform says it took on, and warns when fewer were added than
 that. Zero is normal: it means nothing was unused, or everything unused was
 already quarantined.
 
-Destroying the resource forgets the sweep and leaves every identity in
+Destroying the resource leaves every identity in
 quarantine. With `release_on_destroy = true` it instead releases **everything**
 quarantined under the scope, whoever quarantined it: from the console, by
 auto-quarantine, or by a `sonrai_quarantined_identity`. One of those
 quarantines its identity again on its next apply, so do not point a releasing
-sweep at a scope whose identities other resources hold.
+resource at a scope whose identities other resources hold.
 
 The destroy lists what is quarantined under the scope, releases exactly those
 identities by id, and reads the scope back. It fails, keeping the resource in

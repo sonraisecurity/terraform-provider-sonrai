@@ -236,7 +236,7 @@ func triggers(t *testing.T, values map[string]string) types.Map {
 	return types.MapValueMust(types.StringType, elements)
 }
 
-func TestZombieSweepNeeded(t *testing.T) {
+func TestZombieRunNeeded(t *testing.T) {
 	state := zombieQuarantineModel{
 		DaysSinceLastUsed: types.Int64Value(90),
 		Triggers:          triggers(t, map[string]string{"run": "1"}),
@@ -257,7 +257,7 @@ func TestZombieSweepNeeded(t *testing.T) {
 		{"trigger changed", retriggered, types.Int64Null(), true},
 	}
 	for _, tc := range cases {
-		if got := zombieSweepNeeded(state, tc.plan, tc.configured); got != tc.want {
+		if got := zombieRunNeeded(state, tc.plan, tc.configured); got != tc.want {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -357,21 +357,21 @@ func TestZombieReleaseDiagnostics(t *testing.T) {
 	}
 }
 
-func TestZombieSweepRecordsWhatWasAppliedNotWhatWasSubmitted(t *testing.T) {
-	if got := zombieSweepAdded(10, 17); got != 7 {
-		t.Errorf("zombieSweepAdded(10, 17) = %d", got)
+func TestQuarantineAllRecordsWhatWasAppliedNotWhatWasSubmitted(t *testing.T) {
+	if got := zombiesAdded(10, 17); got != 7 {
+		t.Errorf("zombiesAdded(10, 17) = %d", got)
 	}
-	if got := zombieSweepAdded(10, 8); got != 0 {
-		t.Errorf("a count that fell during the sweep should record 0, got %d", got)
+	if got := zombiesAdded(10, 8); got != 0 {
+		t.Errorf("a count that fell during the run should record 0, got %d", got)
 	}
 
-	if warning := sweepShortfall("aws/r-abcd", 7, 7, ""); warning != nil {
-		t.Errorf("a sweep that applied all it took on should not warn: %v", warning)
+	if warning := quarantineAllShortfall("aws/r-abcd", 7, 7, ""); warning != nil {
+		t.Errorf("a run that applied all it took on should not warn: %v", warning)
 	}
-	if warning := sweepShortfall("aws/r-abcd", 0, 0, ""); warning != nil {
-		t.Errorf("a sweep with nothing to do should not warn: %v", warning)
+	if warning := quarantineAllShortfall("aws/r-abcd", 0, 0, ""); warning != nil {
+		t.Errorf("a run with nothing to do should not warn: %v", warning)
 	}
-	warning := sweepShortfall("aws/r-abcd", 7, 5, "invalid principal: x")
+	warning := quarantineAllShortfall("aws/r-abcd", 7, 5, "invalid principal: x")
 	if warning == nil || warning.Severity() != diag.SeverityWarning ||
 		!strings.Contains(warning.Detail(), "invalid principal: x") {
 		t.Errorf("a shortfall should warn and quote the transaction, got %v", warning)

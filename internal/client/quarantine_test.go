@@ -273,11 +273,11 @@ func TestQuarantineChangeNeverSendsAnEmptyTarget(t *testing.T) {
 			_, err := c.QuarantineIdentity(ctx, "", QuarantineTarget{ResourceID: "arn:aws:iam::111111111111:role/A", Scope: "s"})
 			return err
 		},
-		"sweep without a scope": func() error {
+		"quarantine all without a scope": func() error {
 			_, err := c.QuarantineZombies(ctx, "", 90)
 			return err
 		},
-		"sweep without days": func() error {
+		"quarantine all without days": func() error {
 			_, err := c.QuarantineZombies(ctx, "aws/r-abcd", 0)
 			return err
 		},
@@ -309,7 +309,7 @@ func TestQuarantineChangeNeverSendsAnEmptyTarget(t *testing.T) {
 	}
 }
 
-func TestZombieSweepIsDirectAndCounted(t *testing.T) {
+func TestQuarantineZombiesIsDirectAndCounted(t *testing.T) {
 	var calls []gqlCall
 	c := gqlClient(t, &calls, func(call gqlCall) string {
 		return fmt.Sprintf(`{"data":{"%s":{"success":true,"count":7,"transactionId":"tx-9"}}}`, operation(call))
@@ -322,7 +322,7 @@ func TestZombieSweepIsDirectAndCounted(t *testing.T) {
 	}
 	input := calls[0].Variables["input"].(map[string]any)
 	if input["forceStaged"] != false || input["scope"] != "aws/r-abcd/ou-1" || input["daysSinceLastLogin"] != float64(90) {
-		t.Errorf("unexpected sweep input: %v", input)
+		t.Errorf("unexpected input: %v", input)
 	}
 	if _, sent := input["identityTypes"]; sent {
 		t.Error("identityTypes should be left to the platform's default")
