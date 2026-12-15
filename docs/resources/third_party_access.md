@@ -4,7 +4,8 @@ page_title: "sonrai_third_party_access Resource - sonrai"
 subcategory: ""
 description: |-
   Grants or blocks one third party in one account.
-  A third party nobody has decided on gets whatever the account's mode gives it, which sonrai_third_party_mode sets. This resource is the decision for one third party, and holds whichever way the mode goes. The third party does not have to have reached the account yet: blocking one ahead of time is accepted.
+  A third party nobody has decided on gets whatever the account's mode gives it, which sonrai_third_party_mode sets. This resource is the decision for one third party. The third party does not have to have reached the account yet: in a DEFAULT_GRANTED account, one can be blocked ahead of time.
+  A DEFAULT_BLOCKED account already blocks every third party nobody has granted. Declaring blocked there for one that has not been seen in the account records nothing on the platform and gives a warning, and the console does not list the third party at that account. If the mode later changes to DEFAULT_GRANTED, the third party is granted until the next plan and apply block it again.
   Find third-party ids with the sonrai_third_parties data source.
   Accounts only, like the service controls: a decision staged at an organizational unit or root expands to the accounts present at the time and does not cover accounts added later. Declaring per account -- typically with for_each over the account list -- makes a new account show up as a planned change.
   A third party that already has the declared access is adopted without staging anything. Destroying the resource restores the access the third party had before it; an imported decision has no such record and is left in place.
@@ -17,7 +18,9 @@ description: |-
 
 Grants or blocks one third party in one account.
 
-A third party nobody has decided on gets whatever the account's mode gives it, which `sonrai_third_party_mode` sets. This resource is the decision for one third party, and holds whichever way the mode goes. The third party does not have to have reached the account yet: blocking one ahead of time is accepted.
+A third party nobody has decided on gets whatever the account's mode gives it, which `sonrai_third_party_mode` sets. This resource is the decision for one third party. The third party does not have to have reached the account yet: in a `DEFAULT_GRANTED` account, one can be blocked ahead of time.
+
+A `DEFAULT_BLOCKED` account already blocks every third party nobody has granted. Declaring `blocked` there for one that has not been seen in the account records nothing on the platform and gives a warning, and the console does not list the third party at that account. If the mode later changes to `DEFAULT_GRANTED`, the third party is granted until the next plan and apply block it again.
 
 Find third-party ids with the `sonrai_third_parties` data source.
 

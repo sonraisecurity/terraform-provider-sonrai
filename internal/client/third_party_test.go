@@ -114,7 +114,7 @@ func TestThirdPartyAccessReadsAListedThirdParty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ThirdPartyAccess: %v", err)
 	}
-	if access.Status != ThirdPartyBlocked || !access.Pending || access.Name != "Zeta Monitoring" {
+	if access.Status != ThirdPartyBlocked || !access.Pending || access.Name != "Zeta Monitoring" || access.FromMode {
 		t.Errorf("got %+v", access)
 	}
 	if len(calls) != 1 {
@@ -142,7 +142,7 @@ func TestThirdPartyAccessFallsBackToTheMode(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ThirdPartyAccess: %v", err)
 			}
-			if access.Status != want || access.Name != "Unseen Vendor" || !access.Pending {
+			if access.Status != want || access.Name != "Unseen Vendor" || !access.Pending || !access.FromMode {
 				t.Errorf("got %+v, want status %q", access, want)
 			}
 		})

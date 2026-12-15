@@ -1571,9 +1571,9 @@ resource "sonrai_third_party_access" "no_vendor" {
 }
 ```
 
-This is the decision for one third party, and it holds whichever way the
-account's mode goes. The third party does not have to have reached the account
-yet, so one can be blocked ahead of time.
+This is the decision for one third party. The third party does not have to have
+reached the account yet, so in a `DEFAULT_GRANTED` account one can be blocked
+ahead of time.
 
 Accounts only, for the same reason as the service controls: a decision staged
 at an OU or root expands to the accounts present at the time, and an account
@@ -1581,9 +1581,11 @@ added later does not join it.
 
 A third party that already has the declared access is adopted and nothing is
 staged. That includes one the mode already covers: declaring `blocked` in an
-account that is `DEFAULT_BLOCKED` records nothing on the platform. If a later
-mode switch changes what the third party gets, the next plan shows `access`
-changing and re-stages it. Destroying the resource restores `previous_access`; an imported decision
+account that is `DEFAULT_BLOCKED` records nothing on the platform. Where the
+third party has not been seen in that account, the apply says so with a warning,
+and the console does not list it there. If a later mode switch changes what the
+third party gets, it has the new access until the next plan shows `access`
+changing and the apply re-stages it. Destroying the resource restores `previous_access`; an imported decision
 is left as it is, with a warning.
 
 The platform lists some third parties for reference without controlling them,

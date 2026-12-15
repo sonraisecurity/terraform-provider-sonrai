@@ -64,9 +64,14 @@ func (r *thirdPartyAccessResource) Schema(_ context.Context, _ resource.SchemaRe
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Grants or blocks one third party in one account.\n\n" +
 			"A third party nobody has decided on gets whatever the account's mode gives it, which " +
-			"`sonrai_third_party_mode` sets. This resource is the decision for one third party, and " +
-			"holds whichever way the mode goes. The third party does not have to have reached the " +
-			"account yet: blocking one ahead of time is accepted.\n\n" +
+			"`sonrai_third_party_mode` sets. This resource is the decision for one third party. The " +
+			"third party does not have to have reached the account yet: in a `DEFAULT_GRANTED` " +
+			"account, one can be blocked ahead of time.\n\n" +
+			"A `DEFAULT_BLOCKED` account already blocks every third party nobody has granted. " +
+			"Declaring `blocked` there for one that has not been seen in the account records nothing " +
+			"on the platform and gives a warning, and the console does not list the third party at " +
+			"that account. If the mode later changes to `DEFAULT_GRANTED`, the third party is " +
+			"granted until the next plan and apply block it again.\n\n" +
 			"Find third-party ids with the `sonrai_third_parties` data source.\n\n" +
 			"Accounts only, like the service controls: a decision staged at an organizational unit " +
 			"or root expands to the accounts present at the time and does not cover accounts added " +
@@ -396,6 +401,7 @@ func (r *thirdPartyAccessResource) apply(ctx context.Context, m *thirdPartyAcces
 	m.Pending = types.BoolValue(before.Pending)
 
 	if thirdPartyAccessFor(before.Status) == want {
+		diags.Append(blockedOnlyByModeWarning(scope, thirdPartyID, want, before)...)
 		return true, diags
 	}
 
@@ -414,6 +420,9 @@ func (r *thirdPartyAccessResource) apply(ctx context.Context, m *thirdPartyAcces
 		return false, diags
 	}
 	m.Pending = types.BoolValue(after.Pending)
+	// Blocking a third party whose grant was never deployed only withdraws
+	// the grant, which leaves the mode as the one thing blocking it.
+	diags.Append(blockedOnlyByModeWarning(scope, thirdPartyID, want, after)...)
 	return true, diags
 }
 
@@ -443,6 +452,36 @@ func (r *thirdPartyAccessResource) stage(ctx context.Context, scope, thirdPartyI
 	}
 	return nil, false, fmt.Errorf("the platform accepted the request to make %s %s at %s without recording it: "+
 		"it still reads %s", thirdPartyID, want, scope, current.Status)
+}
+
+// blockedOnlyByMode reports whether a declared block is one the platform has
+// no record of: it stores nothing for a block the account's mode already gives.
+func blockedOnlyByMode(want string, access *client.ThirdPartyAccess) bool {
+	return want == thirdPartyAccessBlocked && access.FromMode && access.Status == client.ThirdPartyBlocked
+}
+
+// blockedOnlyByModeWarning returns a warning when blockedOnlyByMode holds, and
+// nothing otherwise. A staged mode blocks nothing until it is deployed, so the
+// warning must not claim the third party is blocked yet.
+func blockedOnlyByModeWarning(scope, thirdPartyID, want string, access *client.ThirdPartyAccess) (diags diag.Diagnostics) {
+	if !blockedOnlyByMode(want, access) {
+		return diags
+	}
+	summary := "Third party is blocked only by the account's mode"
+	effect := fmt.Sprintf("where the %s mode already blocks it", client.ThirdPartyModeBlocked)
+	if access.Pending {
+		summary = "Third party will be blocked only by the account's mode"
+		effect = fmt.Sprintf("where the staged %s mode will block it once it is submitted and deployed. "+
+			"Until then it is not blocked", client.ThirdPartyModeBlocked)
+	}
+	diags.AddAttributeWarning(
+		path.Root("access"),
+		summary,
+		fmt.Sprintf("%s (%s) has not been seen in %s, %s. No separate block was recorded, so the "+
+			"console does not list it at that account, and it is blocked only while the account is in "+
+			"that mode.", access.Name, thirdPartyID, scope, effect),
+	)
+	return diags
 }
 
 // thirdPartyAccessFor maps a reported status onto the configuration spelling.
