@@ -54,6 +54,21 @@ output "third_party_access" {
   }
 }
 
+output "quarantined_identities" {
+  value = {
+    for arn, r in sonrai_quarantined_identity.this : arn => {
+      scope = r.scope, name = r.name, quarantined_on = r.quarantined_on
+    }
+  }
+}
+
+output "cpf_configs" {
+  value = merge(
+    { for key, r in sonrai_cpf_config.organization : key => r.value },
+    { for name, r in sonrai_cpf_config.scoped : name => r.value },
+  )
+}
+
 output "jit" {
   value = {
     for target, r in sonrai_jit_configuration.this : target => {

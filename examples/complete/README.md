@@ -2,13 +2,15 @@
 
 One root module covering the whole cycle: disable services, protect services
 with exemptions, exempt identities from whole control classes, disable regions,
-set third-party modes and grant or block third parties, configure Just-in-Time
-access, define custom controls and organization policies, assign approvers,
-submit, and deploy the resulting CloudFormation template.
+set third-party modes and grant or block third parties, quarantine identities,
+configure Just-in-Time access, define custom controls and organization
+policies, assign approvers, set firewall settings, submit, and deploy the
+resulting CloudFormation template.
 
 Accounts, organizational units and the root are named by their cloud-native id
-throughout; nothing needs a full scope path. Approvers are the one thing here
-that is not staged: they take effect on apply, whether or not `submit` is set.
+throughout; nothing needs a full scope path. Approvers, firewall settings and
+quarantine are the three things here that are not staged: they take effect on
+apply, whether or not `submit` is set.
 
 Everything is driven from `terraform.tfvars`. Replace the account ids, root
 scope and identities with your own.

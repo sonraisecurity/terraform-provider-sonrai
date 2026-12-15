@@ -146,6 +146,9 @@ func (p *sonraiProvider) Resources(_ context.Context) []func() resource.Resource
 		NewOrganizationPolicyAttachmentResource,
 		NewThirdPartyModeResource,
 		NewThirdPartyAccessResource,
+		NewQuarantinedIdentityResource,
+		NewZombieQuarantineResource,
+		NewCPFConfigResource,
 	}
 }
 
@@ -160,6 +163,8 @@ func (p *sonraiProvider) DataSources(_ context.Context) []func() datasource.Data
 		NewCustomControlsDataSource,
 		NewOrganizationPoliciesDataSource,
 		NewThirdPartiesDataSource,
+		NewQuarantinedIdentitiesDataSource,
+		NewCPFConfigsDataSource,
 	}
 }
 

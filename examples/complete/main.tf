@@ -71,6 +71,17 @@ locals {
       }
     }
   ]...)
+
+  # And for settings at a scope, keyed "key@resource_id".
+  scoped_cpf_configs = merge([
+    for resource_id, settings in var.scoped_cpf_configs : {
+      for key, value in settings : "${key}@${resource_id}" => {
+        resource_id = resource_id
+        key         = key
+        value       = value
+      }
+    }
+  ]...)
 }
 
 # Which account the template deploys into: the delegated admin account where
@@ -208,6 +219,25 @@ resource "sonrai_approvers" "this" {
   approval_type = each.value.approval_type
 }
 
+# Settings are not staged either: each takes effect as soon as it is applied
+# and stays out of the triggers. Removing an entry returns the setting to its
+# default, or lets the scope inherit again.
+resource "sonrai_cpf_config" "organization" {
+  for_each = var.cpf_configs
+
+  key   = each.key
+  value = each.value
+}
+
+resource "sonrai_cpf_config" "scoped" {
+  for_each = local.scoped_cpf_configs
+
+  key         = each.value.key
+  value       = each.value.value
+  root_scope  = var.root_scope
+  resource_id = each.value.resource_id
+}
+
 resource "sonrai_control_submission" "firewall" {
   count = local.deployed ? 1 : 0
 
@@ -283,6 +313,22 @@ data "sonrai_control_transaction" "firewall" {
   wait_timeout   = "2h"
 
   depends_on = [aws_cloudformation_stack.firewall]
+}
+
+# Identities held in quarantine, by ARN. The account is read from the ARN. One
+# that is already quarantined is taken on as it is, and removing an entry
+# releases the identity.
+#
+# Quarantine is not staged: it is applied as this resource is created and
+# released as it is destroyed. AWS enforces it through the controls already
+# deployed, so it waits here for the rollout above to be confirmed.
+resource "sonrai_quarantined_identity" "this" {
+  for_each = var.quarantined_identities
+
+  root_scope = var.root_scope
+  identity   = each.value
+
+  depends_on = [data.sonrai_control_transaction.firewall]
 }
 
 # Unapplies every control under the root scope and returns it to staged. The

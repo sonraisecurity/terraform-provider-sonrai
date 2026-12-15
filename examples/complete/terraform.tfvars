@@ -52,6 +52,31 @@ third_party_access = {
   }
 }
 
+# Users and roles to hold in quarantine, by full ARN. They do not have to be
+# ones the platform reports as unused. Removing an entry releases the identity.
+# Quarantine is applied directly, not staged, so this takes effect whether or
+# not submit is set. AWS needs at least one control deployed before it will
+# quarantine anything; with submit = true the quarantine waits for the rollout.
+quarantined_identities = [
+  "arn:aws:iam::123456789012:role/OldDeployer",
+]
+
+# Organization-wide settings, as strings in the unit the platform stores. These
+# take effect on apply, whether or not submit is set. Removing an entry returns
+# the setting to its default.
+cpf_configs = {
+  zombie_threshold_days   = "60"
+  send_drift_notification = "true"
+}
+
+# Settings at an account, organizational unit or root. Removing an entry lets
+# the scope inherit again.
+scoped_cpf_configs = {
+  "123456789012" = {
+    max_jit_session_grant_period_hrs = "4"
+  }
+}
+
 # Just-in-Time access, keyed by id like everything above. An organizational
 # unit id such as ou-ab12-cdef3456 or the root id, r-abcd, works here too, and
 # covers everything beneath it. Each entry is authoritative: it replaces

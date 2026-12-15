@@ -1,0 +1,355 @@
+package provider
+
+import (
+	"context"
+	"fmt"
+	"regexp"
+	"strconv"
+
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-log/tflog"
+
+	"github.com/sonraisecurity/terraform-provider-sonrai/internal/client"
+)
+
+// quarantineScopePattern matches the clouds the platform can quarantine in.
+var quarantineScopePattern = regexp.MustCompile(`^(aws|gcp)/`)
+
+const zombieThresholdSetting = "zombie_threshold_days"
+
+var (
+	_ resource.Resource               = (*zombieQuarantineResource)(nil)
+	_ resource.ResourceWithConfigure  = (*zombieQuarantineResource)(nil)
+	_ resource.ResourceWithModifyPlan = (*zombieQuarantineResource)(nil)
+)
+
+type zombieQuarantineResource struct {
+	api *client.Client
+}
+
+// NewZombieQuarantineResource returns the sonrai_zombie_quarantine resource.
+func NewZombieQuarantineResource() resource.Resource { return &zombieQuarantineResource{} }
+
+type zombieQuarantineModel struct {
+	ID                types.String `tfsdk:"id"`
+	RootScope         types.String `tfsdk:"root_scope"`
+	ResourceID        types.String `tfsdk:"resource_id"`
+	DaysSinceLastUsed types.Int64  `tfsdk:"days_since_last_used"`
+	Triggers          types.Map    `tfsdk:"triggers"`
+	ReleaseOnDestroy  types.Bool   `tfsdk:"release_on_destroy"`
+	Scope             types.String `tfsdk:"scope"`
+	QuarantinedCount  types.Int64  `tfsdk:"quarantined_count"`
+}
+
+func (r *zombieQuarantineResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_zombie_quarantine"
+}
+
+func (r *zombieQuarantineResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		MarkdownDescription: "Quarantines every unused user and role under an account, " +
+			"organizational unit or root in one step. It is what the console's *Quarantine all* " +
+			"does.\n\n" +
+			"**This is a sweep, not a standing rule.** It quarantines what is unused when it runs. " +
+			"An identity that goes unused later is not covered until the sweep runs again, which " +
+			"changing `triggers` or `days_since_last_used` makes it do. To have the platform keep " +
+			"quarantining unused identities by itself, set `auto_quarantine_enabled` at the scope " +
+			"with `sonrai_cpf_config`.\n\n" +
+			"The sweep does not track which identities it quarantined. Use " +
+			"`sonrai_quarantined_identities` to list them, and `sonrai_quarantined_identity` to " +
+			"hold a particular identity in quarantine.\n\n" +
+			"Destroying the resource forgets the sweep and leaves every identity in quarantine, " +
+			"unless `release_on_destroy` is set.\n\n" +
+			"**The sweep is applied directly, not staged.** It needs no `sonrai_control_submission`: " +
+			"the platform applies it in a transaction of its own, behind any already running for " +
+			"the root scope, and the apply waits for it.\n\n" +
+			"AWS enforces quarantine through the controls already deployed, so at least one " +
+			"protected or disabled service must be deployed in the organization first. Until then " +
+			"the platform refuses.\n\n" +
+			"Applying a sweep discards any other quarantine change the same Sonrai identity has " +
+			"staged in the console and not yet deployed. AWS and GCP only.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				MarkdownDescription: "Identifier of the form `root_scope@resource_id`.",
+				Computed:            true,
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
+			"root_scope": schema.StringAttribute{
+				MarkdownDescription: "Cloud organization root scope, for example `aws/r-abcd`.",
+				Required:            true,
+				Validators: []validator.String{
+					stringvalidator.LengthAtMost(1024),
+					stringvalidator.RegexMatches(quarantineScopePattern, "must be an aws/ or gcp/ scope; quarantine is not available in other clouds"),
+				},
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"resource_id": schema.StringAttribute{
+				MarkdownDescription: "Cloud-native id of what to sweep: an account such as " +
+					"`123456789012`, an organizational unit such as `ou-ab12-cdef3456`, or the root " +
+					"itself, such as `r-abcd`. Give ids bare.",
+				Required: true,
+				Validators: []validator.String{
+					stringvalidator.LengthBetween(1, 256),
+					stringvalidator.RegexMatches(hierarchyResourceIDPattern,
+						"must be a cloud resource id, not a scope path"),
+				},
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
+			},
+			"days_since_last_used": schema.Int64Attribute{
+				MarkdownDescription: "How many days an identity must have gone unused to be " +
+					"quarantined. Defaults to the organization's Zombie Threshold " +
+					"(`zombie_threshold_days`) as it stands each time the sweep runs, which is what " +
+					"the console uses. Changing it runs the sweep again.",
+				Optional: true,
+				Computed: true,
+				Validators: []validator.Int64{
+					int64validator.Between(1, 3650),
+				},
+			},
+			"triggers": schema.MapAttribute{
+				MarkdownDescription: "Arbitrary values that run the sweep again when any of them " +
+					"changes.",
+				ElementType: types.StringType,
+				Optional:    true,
+			},
+			"release_on_destroy": schema.BoolAttribute{
+				MarkdownDescription: "Whether destroying the resource releases what is quarantined " +
+					"under the scope. Defaults to false. **When true, destroy releases every " +
+					"quarantined identity under the scope**, including ones this resource never " +
+					"quarantined: those quarantined from the console, by auto-quarantine, or by a " +
+					"`sonrai_quarantined_identity`.",
+				Optional: true,
+				Computed: true,
+				Default:  booldefault.StaticBool(false),
+			},
+			"scope": schema.StringAttribute{
+				MarkdownDescription: "Canonical scope path `resource_id` resolved to, recomputed on every read.",
+				Computed:            true,
+			},
+			"quarantined_count": schema.Int64Attribute{
+				MarkdownDescription: "How many identities the last sweep quarantined. Zero when " +
+					"nothing under the scope was unused, or everything unused was already " +
+					"quarantined.",
+				Computed: true,
+			},
+		},
+	}
+}
+
+func (r *zombieQuarantineResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	if api := configureClient(req.ProviderData, &resp.Diagnostics); api != nil {
+		r.api = api
+	}
+}
+
+func (r *zombieQuarantineResource) resolve(ctx context.Context, m *zombieQuarantineModel) (string, error) {
+	scope, err := scopeByID(ctx, r.api, m.RootScope, m.ResourceID)
+	if err != nil {
+		return "", err
+	}
+	m.Scope = types.StringValue(scope)
+	m.ID = types.StringValue(m.RootScope.ValueString() + importSeparator + m.ResourceID.ValueString())
+	return scope, nil
+}
+
+func (r *zombieQuarantineResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan, config zombieQuarantineModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(r.sweep(ctx, &plan, config.DaysSinceLastUsed)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *zombieQuarantineResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state zombieQuarantineModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	// Only the scope is refreshed. What the sweep quarantined is not tracked,
+	// so there is nothing else whose drift could be read.
+	if _, err := r.resolve(ctx, &state); err != nil {
+		if isNotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		resp.Diagnostics.Append(diagnoseScopeByID(state.RootScope, state.ResourceID, err)...)
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func (r *zombieQuarantineResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state, config zombieQuarantineModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if !zombieSweepNeeded(state, plan, config.DaysSinceLastUsed) {
+		// Only release_on_destroy changed, which describes nothing on the
+		// platform.
+		plan.ID = state.ID
+		plan.Scope = state.Scope
+		plan.DaysSinceLastUsed = state.DaysSinceLastUsed
+		plan.QuarantinedCount = state.QuarantinedCount
+		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+		return
+	}
+
+	resp.Diagnostics.Append(r.sweep(ctx, &plan, config.DaysSinceLastUsed)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+// ModifyPlan keeps what the last sweep recorded when an update will not run
+// another, so a plan that only flips release_on_destroy shows only that.
+func (r *zombieQuarantineResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() || req.State.Raw.IsNull() {
+		return
+	}
+	var plan, state, config zombieQuarantineModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !plan.RootScope.Equal(state.RootScope) || !plan.ResourceID.Equal(state.ResourceID) ||
+		state.DaysSinceLastUsed.IsNull() ||
+		config.DaysSinceLastUsed.IsUnknown() || zombieSweepNeeded(state, plan, config.DaysSinceLastUsed) {
+		return
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("days_since_last_used"), state.DaysSinceLastUsed)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("quarantined_count"), state.QuarantinedCount)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("scope"), state.Scope)...)
+}
+
+// zombieSweepNeeded reports whether an update changes what the sweep does, as
+// opposed to only what destroy does.
+func zombieSweepNeeded(state, plan zombieQuarantineModel, configuredDays types.Int64) bool {
+	if !plan.Triggers.Equal(state.Triggers) {
+		return true
+	}
+	return !configuredDays.IsNull() && !configuredDays.Equal(state.DaysSinceLastUsed)
+}
+
+func (r *zombieQuarantineResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state zombieQuarantineModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !state.ReleaseOnDestroy.ValueBool() {
+		tflog.Info(ctx, "forgetting a quarantine sweep; nothing is released")
+		return
+	}
+
+	scope, err := r.resolve(ctx, &state)
+	if err != nil {
+		if isNotFound(err) {
+			return
+		}
+		resp.Diagnostics.Append(diagnoseScopeByID(state.RootScope, state.ResourceID, err)...)
+		return
+	}
+
+	// The platform picks what to release by matching the start of each scope
+	// path, so a sibling whose id begins with this one's would be released
+	// with it.
+	outside, err := r.api.QuarantinedOutside(ctx, scope)
+	if err != nil {
+		resp.Diagnostics.Append(diagnoseAPIError("Unable to read quarantine", err)...)
+		return
+	}
+	if len(outside) > 0 {
+		resp.Diagnostics.AddError(
+			"Releasing here would release identities outside the scope",
+			fmt.Sprintf("%s is also the start of the path of another scope, %s, which has "+
+				"quarantined identities. The platform would release those too. Nothing was released. "+
+				"Release the identities under %s individually, or set release_on_destroy to false.",
+				scope, outside[0].Scope, scope),
+		)
+		return
+	}
+
+	tflog.Warn(ctx, "releasing every quarantined identity", map[string]any{"scope": scope})
+	change, err := r.api.ReleaseZombies(ctx, scope)
+	if err != nil {
+		resp.Diagnostics.Append(diagnoseAPIError("Unable to release the identities from quarantine", err)...)
+		return
+	}
+	if _, err := r.api.WaitForQuarantineChange(ctx, change, quarantineChangeTimeout); err != nil {
+		resp.Diagnostics.Append(quarantineNotConfirmed("release", "the identities under "+scope, change, err))
+	}
+}
+
+// sweep quarantines everything unused under the scope and records the result
+// on m.
+func (r *zombieQuarantineResource) sweep(ctx context.Context, m *zombieQuarantineModel, configuredDays types.Int64) diag.Diagnostics {
+	var diags diag.Diagnostics
+
+	scope, err := r.resolve(ctx, m)
+	if err != nil {
+		diags.Append(diagnoseScopeByID(m.RootScope, m.ResourceID, err)...)
+		return diags
+	}
+
+	days := configuredDays.ValueInt64()
+	if configuredDays.IsNull() || configuredDays.IsUnknown() {
+		setting, err := r.api.CPFSetting(ctx, zombieThresholdSetting)
+		if err != nil {
+			diags.Append(diagnoseAPIError("Unable to read the organization's Zombie Threshold", err)...)
+			return diags
+		}
+		days, err = strconv.ParseInt(setting.Value, 10, 64)
+		if err != nil || days < 1 {
+			diags.AddAttributeError(path.Root("days_since_last_used"),
+				"The organization's Zombie Threshold is not usable",
+				fmt.Sprintf("%s is %q, which is not a number of days. Set days_since_last_used.",
+					zombieThresholdSetting, setting.Value))
+			return diags
+		}
+	}
+
+	tflog.Info(ctx, "quarantining unused identities", map[string]any{"scope": scope, "days": days})
+	change, err := r.api.QuarantineZombies(ctx, scope, days)
+	if err != nil {
+		diags.Append(quarantineRefused("Unable to quarantine the unused identities", m.RootScope.ValueString(), err)...)
+		return diags
+	}
+	if _, err := r.api.WaitForQuarantineChange(ctx, change, quarantineChangeTimeout); err != nil {
+		diags.Append(quarantineNotConfirmed("quarantine", "the unused identities under "+scope, change, err))
+		return diags
+	}
+
+	m.DaysSinceLastUsed = types.Int64Value(days)
+	m.QuarantinedCount = types.Int64Value(int64(change.Count))
+	return diags
+}

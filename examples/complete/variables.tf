@@ -109,6 +109,44 @@ variable "third_party_access" {
   }
 }
 
+variable "quarantined_identities" {
+  description = "Full ARNs of the IAM users and roles to hold in quarantine. Any user or role can be listed. Quarantine is applied directly, not staged, and AWS refuses it until at least one control is deployed in the organization. This example takes AWS identities; the resource also takes GCP principals, with their project in resource_id."
+  type        = set(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for arn in var.quarantined_identities :
+      can(regex("^arn:aws[a-z-]*:iam::[0-9]{12}:(user|role)/[^*?]+$", arn))
+    ])
+    error_message = "Each quarantined_identities entry must be the full ARN of an IAM user or role, such as \"arn:aws:iam::123456789012:role/Example\". Patterns are not accepted."
+  }
+}
+
+variable "cpf_configs" {
+  description = "Organization-wide firewall settings: key => value, as a string in the unit the platform stores. The sonrai_cpf_configs data source lists the keys, with the type and unit of each. Needs a token that administers the whole organization."
+  type        = map(string)
+  default     = {}
+}
+
+variable "scoped_cpf_configs" {
+  description = "Firewall settings at a scope: cloud-native id of the account, organizational unit or root => key => value. The keys are auto_quarantine_enabled, auto_quarantine_days, max_jit_session_grant_period_hrs and max_pond_session_grant_period_hrs."
+  type        = map(map(string))
+  default     = {}
+
+  validation {
+    condition = alltrue(flatten([
+      for resource_id, settings in var.scoped_cpf_configs : [
+        for key, value in settings : contains([
+          "auto_quarantine_enabled", "auto_quarantine_days",
+          "max_jit_session_grant_period_hrs", "max_pond_session_grant_period_hrs",
+        ], key)
+      ]
+    ]))
+    error_message = "Each scoped_cpf_configs key must be one of auto_quarantine_enabled, auto_quarantine_days, max_jit_session_grant_period_hrs or max_pond_session_grant_period_hrs."
+  }
+}
+
 variable "jit_configurations" {
   description = "Just-in-Time configuration, keyed by the cloud-native id of the account, organizational unit or root it applies to. Each entry replaces whatever is configured there already."
   type = map(object({

@@ -456,11 +456,13 @@ with `import` blocks. Each resource's import ID:
 | `sonrai_organization_policy_attachment` | `policy_id@root_scope@resource_id` | `a1b2c3d4-0000-4000-8000-000000000000@aws/r-abcd@ou-abcd-1a2b3c4d` |
 | `sonrai_third_party_mode` | `root_scope@resource_id` | `aws/r-abcd@r-abcd` |
 | `sonrai_third_party_access` | `third_party_id@root_scope@resource_id` | `2e32503e-0000-4000-8000-000000000000@aws/r-abcd@123456789012` |
+| `sonrai_quarantined_identity` | `identity@root_scope`, plus `@resource_id` in GCP | `arn:aws:iam::123456789012:role/OldDeployer@aws/r-abcd` |
+| `sonrai_cpf_config` | `key`, or `key@root_scope@resource_id` for a setting at a scope | `zombie_threshold_days`, `auto_quarantine_enabled@aws/r-abcd@ou-abcd-1a2b3c4d` |
 | `sonrai_control_submission` | The transaction id | `a1b2c3d4-0000-4000-8000-000000000000` |
 | `aws_cloudformation_stack` | The stack name | `SonraiCloudPermissionFirewall` |
 
-`sonrai_control_reset` cannot be imported; it records an action, not a
-setting.
+`sonrai_control_reset` and `sonrai_zombie_quarantine` cannot be imported; each
+records an action, not a setting.
 
 **Import the stack and its submission together.** The stack's `SonraiId`
 output names the transaction it is running, as `<org>:<transaction id>`. That
@@ -556,7 +558,60 @@ import {
   to       = sonrai_third_party_access.this[each.key]
   id       = "${each.value.third_party_id}@${var.root_scope}@${each.value.resource_id}"
 }
+
+import {
+  for_each = var.quarantined_identities
+  to       = sonrai_quarantined_identity.this[each.key]
+  id       = "${each.value}@${var.root_scope}"
+}
+
+import {
+  for_each = var.cpf_configs
+  to       = sonrai_cpf_config.organization[each.key]
+  id       = each.key
+}
+
+import {
+  for_each = local.scoped_cpf_configs
+  to       = sonrai_cpf_config.scoped[each.key]
+  id       = "${each.value.key}@${var.root_scope}@${each.value.resource_id}"
+}
 ```
+
+What to put in `terraform.tfvars` for these three can be read from the
+platform. These outputs print each variable ready to paste:
+
+```hcl
+data "sonrai_quarantined_identities" "adopt" {
+  root_scope = var.root_scope
+}
+
+data "sonrai_cpf_configs" "adopt" {}
+
+output "quarantined_identities" {
+  value = data.sonrai_quarantined_identities.adopt.identities
+}
+
+# Only the settings someone has changed. One left at its default needs no
+# resource.
+output "cpf_configs" {
+  value = {
+    for c in data.sonrai_cpf_configs.adopt.configs : c.key => c.value
+    if c.overridden
+  }
+}
+
+output "scoped_cpf_configs" {
+  value = {
+    for o in data.sonrai_cpf_configs.adopt.scoped_overrides :
+    o.resource_id => { (o.key) = o.value }...
+    if o.root_scope == var.root_scope
+  }
+}
+```
+
+`scoped_cpf_configs` comes out as a list of one-entry maps per scope; merge
+each list into one map when pasting.
 
 Organization policies are imported by id, which the platform assigns. Look the
 ids up by name; only a policy written in Sonrai can be imported:
@@ -625,6 +680,17 @@ Things to know about imported resources:
 - **Organization policy attachments** are imported where the policy is
   attached, not where it is inherited. Import at the organizational unit or
   root that `sonrai_organization_policies` reports in `attached_resource_ids`.
+- **Quarantined identities** do not have to be imported: one that is already
+  quarantined is taken on as it is when created. Either
+  way the resource then owns the quarantine, and destroying it releases the
+  identity. Bring under Terraform only the identities it should be able to
+  release. A large organization can hold thousands that auto-quarantine put
+  there; leave those to the platform.
+- **Settings** do not have to be imported either: creating one sets the value,
+  and a plan over one that already matches changes nothing on the platform.
+  Importing is the way to confirm the configuration matches before anything is
+  written. Either way, destroying the resource returns an organization-wide
+  setting to its default and removes a scope's value, whatever it was before.
 - **Third-party modes and access** do not have to be imported: one that
   already matches is taken on as it is when created. Imported, they take the
   platform's reading as their starting point and have no recorded previous
@@ -689,13 +755,19 @@ Which targets a resource accepts depends on what it manages:
 | Resource | Accepts |
 |---|---|
 | `sonrai_account_disabled_service`, `sonrai_account_protected_service`, `sonrai_region_control`, `sonrai_third_party_access` | Accounts only. To cover several accounts, list each one. |
-| `sonrai_jit_configuration`, `sonrai_exempted_identity`, `sonrai_approvers`, `sonrai_entitlements`, `sonrai_organization_policy_attachment`, `sonrai_third_party_mode` | Accounts, organizational units and the root. |
+| `sonrai_jit_configuration`, `sonrai_exempted_identity`, `sonrai_approvers`, `sonrai_entitlements`, `sonrai_organization_policy_attachment`, `sonrai_third_party_mode`, `sonrai_zombie_quarantine`, `sonrai_cpf_config` (for a setting at a scope) | Accounts, organizational units and the root. |
 
 `sonrai_custom_control` belongs to the whole organization and takes neither.
 `sonrai_organization_policy` takes only the `root_scope` of the AWS
 organization it is written for; where it applies is set by its attachments.
-`sonrai_third_parties` lists a whole `root_scope`, and takes a `resource_id`
-only to narrow the list to one account or organizational unit.
+`sonrai_third_parties` and `sonrai_quarantined_identities` list a whole
+`root_scope`, and take a `resource_id` only to narrow the list to one account
+or organizational unit.
+`sonrai_quarantined_identity` takes a `root_scope` and the identity's own id. In
+AWS the account is in the ARN, so `resource_id` is read from it and need not be
+given. In GCP it is the project, and is required.
+`sonrai_cpf_config` takes neither for an organization-wide setting, and both
+for a setting at a scope.
 `sonrai_scope` resolves any of these ids to its path, for reference.
 
 The provider resolves the scope path on every operation, so moving an account
@@ -1518,6 +1590,250 @@ The platform lists some third parties for reference without controlling them,
 Sonrai itself among them. `sonrai_third_parties` marks these `display_only`,
 and declaring one fails the apply.
 
+### `sonrai_quarantined_identity`
+
+Holds one identity in quarantine, which denies it every action until it is
+released: an IAM user or role in AWS, a service account in GCP.
+
+| Attribute | Type | | |
+|---|---|---|---|
+| `root_scope` | string | required | Cloud organization root scope. Forces replacement. |
+| `identity` | string | required | The identity's own id: an ARN in AWS, a principal in GCP. Patterns and groups are not accepted. Forces replacement. |
+| `resource_id` | string | optional in AWS, required in GCP | Account or project the identity is quarantined in. In AWS it is read from the ARN when left out, and must match it when given. |
+| `scope` | string | computed | Canonical scope path of that account or project. |
+| `name` | string | computed | Name the platform lists the identity under. |
+| `quarantined_on` | string | computed | When it went into quarantine, in RFC 3339. |
+
+```hcl
+resource "sonrai_quarantined_identity" "old_deployer" {
+  root_scope = "aws/r-abcd"
+  identity   = "arn:aws:iam::123456789012:role/OldDeployer"
+}
+```
+
+Any user or role can be quarantined. It does not have to be one the platform
+lists as unused. IAM Identity Center roles are refused.
+
+In GCP, name the identity by its principal and give the project. A principal
+does not say which project it lives in, so `resource_id` is required, and the
+identity is quarantined in that project:
+
+```hcl
+resource "sonrai_quarantined_identity" "old_pipeline" {
+  root_scope  = "gcp/organizations|123456789012"
+  resource_id = "my-project"
+  identity    = "principal://iam.googleapis.com/projects/-/serviceAccounts/pipeline@my-project.iam.gserviceaccount.com"
+}
+```
+
+In GCP only service accounts can be quarantined. A user principal is refused
+at plan time: the platform would accept it, report success, and quarantine
+nothing. `sonrai_quarantined_identities` shows the form of every identity
+already in quarantine.
+
+**Quarantine is applied directly, not staged.** Unlike the controls, it needs
+no `sonrai_control_submission`: create returns once the identity is
+quarantined, and destroy once it is released. The platform applies
+each change in a transaction of its own, which waits behind any other running
+for the root scope, and the apply waits with it for up to 30 minutes.
+
+In AWS, quarantine is enforced through the controls already deployed. Until
+at least one service is protected or disabled and deployed in the
+organization, the platform refuses. It reports the refusal as an internal
+error that does not give the reason, so the provider adds a warning that does.
+In a configuration that also deploys the first
+controls, give the quarantines a `depends_on` naming what confirms the
+rollout, as [`examples/complete`](examples/complete) does:
+
+```hcl
+resource "sonrai_quarantined_identity" "this" {
+  for_each   = var.quarantined_identities
+  root_scope = var.root_scope
+  identity   = each.value
+
+  depends_on = [data.sonrai_control_transaction.firewall]
+}
+```
+
+An identity that is already quarantined is adopted as it is. Destroying the
+resource releases the identity, including one it adopted.
+
+The platform reports success for two quarantines it does not apply: an
+identity an applied tag exemption protects, and an identity it then finds it
+cannot quarantine. The provider checks after
+every change, and fails the apply naming the identity and quoting what the
+platform's transaction ended with.
+
+While a transaction is already applying a change for the identity, create and
+destroy both stop with an error and change nothing. Apply again once it has
+finished.
+
+A quarantine or a release waits its turn behind any other change being rolled
+out under the same root scope, including a control submission still waiting on
+its CloudFormation stack. The provider waits up to 30 minutes for it. Past
+that it fails the apply without recording the change, and the change is still
+queued: the next apply finds it in progress, and adopts it once it has landed.
+
+The platform applies each identity in a transaction of its own, one at a time
+for a root scope, so many of them in one apply take about four seconds each:
+200 take roughly a quarter of an hour. To quarantine everything unused under
+a scope, `sonrai_zombie_quarantine` does it in one transaction.
+
+Applying a quarantine or a release discards any other quarantine change the
+same Sonrai identity has staged in the console and not deployed.
+
+Import with `identity@root_scope` in AWS, and
+`identity@root_scope@resource_id` in GCP.
+
+#### Alongside auto-quarantine
+
+Each resource holds one named identity and nothing else, so what
+auto-quarantine does to other identities never shows in a plan. Three cases
+are worth knowing:
+
+- **Auto-quarantine got there first.** Declaring an identity it has already
+  quarantined adopts it. From then on destroying the resource releases it, and
+  auto-quarantine takes it again at its next run if it is still unused.
+- **Someone releases a declared identity.** A release from the console, or an
+  approved request to bring the identity back, removes it from state at the
+  next refresh. The plan then shows the resource being created, and applying
+  quarantines the identity again. Read the plan: to let the release stand,
+  remove the identity from the configuration.
+- **Listing what the platform holds.** `sonrai_quarantined_identities` is read
+  fresh on every run and keeps nothing between them. Do not feed its
+  `identities` into `sonrai_quarantined_identity` with `for_each`: every
+  identity auto-quarantine adds would become a resource, and each one it or
+  anyone else releases would show as a resource to destroy.
+
+Use this resource for identities that must stay locked whatever their usage,
+and leave the unused population to auto-quarantine.
+
+### `sonrai_zombie_quarantine`
+
+Quarantines every unused user and role under an account, organizational unit or
+root in one step. It is the console's *Quarantine all*. AWS and GCP.
+
+| Attribute | Type | | |
+|---|---|---|---|
+| `root_scope` | string | required | Cloud organization root scope. Forces replacement. |
+| `resource_id` | string | required | Account id, organizational unit id, or the root's own id. Forces replacement. |
+| `days_since_last_used` | number | optional | Days unused before an identity is quarantined. Defaults to the organization's `zombie_threshold_days` each time the sweep runs. Changing it runs the sweep again. |
+| `triggers` | map(string) | optional | Arbitrary values; a change to any runs the sweep again. |
+| `release_on_destroy` | bool | optional | Whether destroy releases everything quarantined under the scope. Defaults to false. |
+| `scope` | string | computed | Canonical scope path `resource_id` resolved to. |
+| `quarantined_count` | number | computed | How many identities the last sweep quarantined. |
+
+```hcl
+resource "sonrai_zombie_quarantine" "sandbox" {
+  root_scope  = "aws/r-abcd"
+  resource_id = "ou-ab12-cdef3456"
+
+  triggers = {
+    run = var.sweep_run
+  }
+}
+```
+
+This is a sweep, not a standing rule. It quarantines what is unused when it
+runs, and an identity that goes unused later is not covered until it runs
+again. To have the platform keep quarantining by itself, set
+`auto_quarantine_enabled` at the scope with `sonrai_cpf_config`; a scope with
+that on has no need of this resource.
+
+Like `sonrai_quarantined_identity`, the sweep is applied directly and needs no
+submission, and in AWS it needs at least one control deployed first.
+
+The sweep keeps no list of what it quarantined, so there is nothing in state
+to drift. `sonrai_quarantined_identities` lists what is quarantined under the
+scope, and `quarantined_count` says how many the last run added. Zero is
+normal: it means nothing was unused, or everything unused was already
+quarantined.
+
+Destroying the resource forgets the sweep and leaves every identity in
+quarantine. With `release_on_destroy = true` it instead releases **everything**
+quarantined under the scope, whoever quarantined it: from the console, by
+auto-quarantine, or by a `sonrai_quarantined_identity`. The release is refused
+when another scope's path begins with this one's, since the platform would
+release that scope's identities as well.
+
+### `sonrai_cpf_config`
+
+Sets one Cloud Permissions Firewall setting, for the whole organization or at
+one scope.
+
+| Attribute | Type | | |
+|---|---|---|---|
+| `key` | string | required | Key of the setting. Forces replacement. |
+| `value` | string | required | Value, as a string, in the unit the platform stores. After a refresh, what the platform reports. |
+| `root_scope` | string | optional | Cloud organization root scope, for a setting at a scope. Forces replacement. |
+| `resource_id` | string | optional | Account id, organizational unit id, or the root's own id, for a setting at a scope. Forces replacement. |
+| `scope` | string | computed | Canonical scope path `resource_id` resolved to. Empty for an organization-wide setting. |
+| `label` | string | computed | The setting's name in the console. |
+| `type` | string | computed | `boolean`, `integer` or `text`. |
+| `unit` | string | computed | Unit `value` is in. Empty for a setting that has none. |
+| `default_value` | string | computed | What applies when the setting is not set. |
+
+```hcl
+resource "sonrai_cpf_config" "zombie_threshold" {
+  key   = "zombie_threshold_days"
+  value = "60"
+}
+
+resource "sonrai_cpf_config" "sandbox_auto_quarantine" {
+  key         = "auto_quarantine_enabled"
+  value       = "true"
+  root_scope  = "aws/r-abcd"
+  resource_id = "ou-ab12-cdef3456"
+}
+```
+
+Only settings the console offers can be set. The platform holds others, used
+for internal tuning, and the provider neither lists nor changes them. Read
+`sonrai_cpf_configs` for the settings available in your organization.
+
+**Organization-wide** settings are the ones on the console's Settings screen.
+Which ones those are is read from the platform, so a setting added to the
+screen becomes available here without a provider release. A few settings on
+that list are shown by the console only when a feature or a cloud is enabled
+for the organization. The provider cannot see those conditions and accepts
+them all.
+
+**At a scope**, four settings can be set:
+
+| Key | Type | Which scope wins | When no scope sets it |
+|---|---|---|---|
+| `auto_quarantine_enabled` | boolean | The topmost. It cannot be turned off beneath a scope that turns it on. | Off. |
+| `auto_quarantine_days` | integer, days | The topmost, at or above the scope that turns auto-quarantine on. | The organization's `zombie_threshold_days`. |
+| `max_jit_session_grant_period_hrs` | integer, hours | The closest. | The organization-wide setting of the same key. |
+| `max_pond_session_grant_period_hrs` | integer, hours; `0` is no limit | The closest. | The organization-wide setting of the same key. |
+
+`value` is always a string: `"true"` or `"false"` for a boolean, digits for a
+number. Numbers are in the stored unit, which is not always the unit the
+console displays. `pond_request_ttl_in_sec` takes seconds even though the
+console shows hours; `sonrai_cpf_configs` reports both units. The value is
+checked against the setting's type and limits while the plan is built.
+
+A setting takes effect as soon as it is applied. Nothing is staged and no
+submission is involved.
+
+Destroying the resource returns an organization-wide setting to its default,
+and removes what a scope sets so that it inherits again. Creating one over a
+setting that already has a value simply sets it; there is no previous value to
+restore.
+
+Turning `auto_quarantine_enabled` on makes the platform quarantine unused
+identities under the scope once a day. Like every quarantine it is applied
+directly, and in AWS it does nothing until at least one control is deployed in
+the organization. See
+[Alongside auto-quarantine](#alongside-auto-quarantine) for how that sits with
+identities declared in Terraform.
+
+Organization-wide settings and the two maximums need a token that administers
+the whole organization. A token that administers part of it can set the two
+auto-quarantine settings within the scopes it holds, and is refused the rest.
+
+Import with `key`, or `key@root_scope@resource_id` for a setting at a scope.
+
 ## Data sources
 
 ### `sonrai_scope`
@@ -1733,6 +2049,74 @@ someone has granted or blocked it. `status` is `GRANTED`, `BLOCKED`, or
 `MIXED` when the accounts under the scope disagree, and already counts a
 staged change; `pending` says whether one is outstanding. `account_ids` are
 the third party's own cloud accounts.
+
+### `sonrai_quarantined_identities`
+
+Lists the identities in quarantine under a root scope, and the quarantines and
+releases staged there. AWS and GCP.
+
+| Attribute | Type | | |
+|---|---|---|---|
+| `root_scope` | string | required | Cloud organization root scope. |
+| `resource_id` | string | optional | Account or organizational unit to narrow the list to. Omit for the whole root scope. |
+| `scope` | string | computed | Scope path the list was read at. |
+| `identities` | set(string) | computed | Just the ids of the quarantined identities: ARNs in AWS. |
+| `quarantined` | list(object) | computed | `identity`, `name`, `resource_id`, `scope`, `quarantined_on`, `quarantined_by`, `quarantined_by_name`, `release_pending`. |
+| `staged` | list(object) | computed | `identity`, `name`, `resource_id`, `scope`, `action`, `staged_by`, `deploying`. |
+
+```hcl
+data "sonrai_quarantined_identities" "org" {
+  root_scope = "aws/r-abcd"
+}
+
+output "quarantined" {
+  value = data.sonrai_quarantined_identities.org.identities
+}
+```
+
+`quarantined` holds every identity in quarantine, however it got there.
+`staged` holds quarantines (`ADD`) and releases (`REMOVE`) that someone staged
+in the console and has not applied; the provider itself stages none. A list too long to read in full fails the read. It
+is never returned in part.
+
+### `sonrai_cpf_configs`
+
+Lists every setting `sonrai_cpf_config` can set.
+
+| Attribute | Type | | |
+|---|---|---|---|
+| `root_scope` | string | optional | Cloud organization root scope, to report the per-scope settings in effect at a scope. |
+| `resource_id` | string | optional | Account, organizational unit or root to report them at. |
+| `scope` | string | computed | Scope path `resource_id` resolved to. Empty when none was given. |
+| `keys` | set(string) | computed | Just the keys of the organization-wide settings. |
+| `configs` | list(object) | computed | `key`, `value`, `default_value`, `label`, `description`, `location`, `type`, `unit`, `display_unit`, `overridden`. |
+| `scoped_overrides` | list(object) | computed | `key`, `value`, `root_scope`, `resource_id`, `scope`. |
+| `scoped_configs` | list(object) | computed | `key`, `label`, `description`, `type`, `unit`, `default_value`, `fallback_key`, `value`, `source_scope`, `inherited`. |
+
+```hcl
+data "sonrai_cpf_configs" "all" {}
+
+output "settings" {
+  value = { for c in data.sonrai_cpf_configs.all.configs : c.key => c.value }
+}
+```
+
+`configs` holds the organization-wide settings on the console's Settings
+screen, with the value in effect. `unit` is the unit the value is stored in,
+which is what `sonrai_cpf_config` takes; `display_unit` is the unit the console
+shows when that differs. `overridden` is true where the value differs from the
+default, which marks the settings someone has changed.
+
+`scoped_overrides` holds every setting set at a scope anywhere in the
+organization, with or without `root_scope` and `resource_id`. Each entry
+carries the `root_scope` and `resource_id` a `sonrai_cpf_config` needs to
+import it.
+
+`scoped_configs` always holds the four settings that can be set at a scope.
+With `root_scope` and `resource_id`, each also carries the `value` in effect at
+that scope, the `source_scope` that sets it, and whether it is `inherited` from
+above. An empty `source_scope` means no scope sets it, and the organization-wide
+setting named by `fallback_key`, or the `default_value`, applies.
 
 ### `sonrai_pending_changes`
 
